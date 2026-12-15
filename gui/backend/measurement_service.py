@@ -351,6 +351,7 @@ class _MeasurementWorker(QObject):
         thickness = config["thickness"]
         diameter  = config["diameter"]
         sample_name = config["sample_name"]
+        shape = config["shape"]
 
         # Progress callback — emits real-time per-iteration data to the GUI
         def _sigma_progress(iter_data: dict):
@@ -379,7 +380,7 @@ class _MeasurementWorker(QObject):
                     self._read_sample_temperature,
                     progress_callback=_sigma_progress,
                     fallback_temperature=current_temp,
-                    sample_t=thickness, sample_dia=diameter,
+                    sample_t=thickness, sample_dia=diameter, sample_shape = shape
                     verbose=True, logger=temp_logger,
                 )
 

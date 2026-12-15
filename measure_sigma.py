@@ -79,7 +79,7 @@ def _make_resource_manager():
     return pyvisa.ResourceManager()
 
 
-def measure_sigma(sample_t=None, sample_dia=None, verbose=True, logger=None,
+def measure_sigma(sample_t=None, sample_dia=None,sample_shape=None, verbose=True, logger=None,
                   progress_callback=None):
     """
     Measure electrical conductivity using Van der Pauw method.
@@ -544,6 +544,8 @@ def measure_sigma(sample_t=None, sample_dia=None, verbose=True, logger=None,
     # Geometry correction
     D1 = sample_dia
     d1 = (D1 - 9.0) / 2.0
+    if sample_shape == 'Square':
+        d1 = d1/np.sqrt(2)
     error = 4 * ((d1**2) / (2 * D1**2 * np.log(2)))
     corr_sigma = sigma_avg * (1 - error)
     
