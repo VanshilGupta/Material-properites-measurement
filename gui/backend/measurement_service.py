@@ -380,7 +380,7 @@ class _MeasurementWorker(QObject):
                     self._read_sample_temperature,
                     progress_callback=_sigma_progress,
                     fallback_temperature=current_temp,
-                    sample_t=thickness, sample_dia=diameter, sample_shape = shape
+                    sample_t=thickness, sample_dia=diameter, sample_shape = shape,
                     verbose=True, logger=temp_logger,
                 )
 
