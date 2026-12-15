@@ -10,7 +10,7 @@ Thermoelectric Material Properties Measurement System.
 Key Features:
 - Connect/disconnect to Eurotherm via COM port
 - Read current temperature
-- Set target temperature
+- Set target temperaturef
 - Set ramp rate (°C/min)
 - Wait for temperature stabilization
 - Auto/Manual mode control
@@ -187,7 +187,7 @@ class EurothermController:
     # -------------------------------------------------------------------------
     
     @_serialized
-    def connect(self) -> bool:
+    def connect(self, cancel_event: Optional[threading.Event] = None) -> bool:
         """
         Connect to the Eurotherm controller.
         
@@ -198,12 +198,18 @@ class EurothermController:
         Returns:
             True if connected successfully, False otherwise
         """
-        if self.auto_detect and not self._resolve_com_port():
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        if self.auto_detect and not self._resolve_com_port(cancel_event):
             self._connected = False
+            return False
+        if cancel_event is not None and cancel_event.is_set():
             return False
         return self._open_port()
     
-    def _resolve_com_port(self) -> bool:
+    def _resolve_com_port(
+        self, cancel_event: Optional[threading.Event] = None
+    ) -> bool:
         """Find the port the Eurotherm answers on; store it in ``com_port``."""
         configured = self.com_port
         result = find_eurotherm_port(
@@ -212,6 +218,7 @@ class EurothermController:
             baud_rate=self.baud_rate,
             probe_timeout=self.probe_timeout,
             log=self._log if self.logger else None,
+            cancel_event=cancel_event,
         )
         if result.com_port is None:
             self._log('error', f"Eurotherm not found on any COM port. {result.summary()}")
@@ -774,6 +781,7 @@ def probe_port(
     baud_rate: int = 9600,
     timeout: float = 1.0,
     attempts: int = 2,
+    cancel_event: Optional[threading.Event] = None,
 ) -> PortAttempt:
     """Open ``COM<com_port>`` and check whether a Eurotherm answers on it.
 
@@ -798,13 +806,31 @@ def probe_port(
     try:
         reply = b""
         for attempt in range(attempts):
+            if cancel_event is not None and cancel_event.is_set():
+                break
             ser.reset_input_buffer()
             ser.write(request)
-            reply = ser.read(_PROBE_REPLY_LEN)
+            if cancel_event is None:
+                reply = ser.read(_PROBE_REPLY_LEN)
+            else:
+                partial = bytearray()
+                deadline = time.monotonic() + timeout
+                while len(partial) < _PROBE_REPLY_LEN:
+                    if cancel_event.is_set():
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    ser.timeout = min(0.1, remaining)
+                    partial.extend(ser.read(_PROBE_REPLY_LEN - len(partial)))
+                reply = bytes(partial)
             if _is_valid_process_value_reply(reply, device_address):
                 return PortAttempt(com_port, True, "Eurotherm replied")
             if attempt < attempts - 1:
-                time.sleep(EurothermController.RETRY_DELAY)
+                if cancel_event is None:
+                    time.sleep(EurothermController.RETRY_DELAY)
+                elif cancel_event.wait(EurothermController.RETRY_DELAY):
+                    break
         detail = (f"invalid reply ({len(reply)} bytes)" if reply
                   else "no reply")
         return PortAttempt(com_port, False, detail)
@@ -820,6 +846,7 @@ def find_eurotherm_port(
     baud_rate: int = 9600,
     probe_timeout: float = 1.0,
     log: Optional[Callable[[str, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> PortScanResult:
     """Locate the Eurotherm: ``preferred`` port first, then every other port.
 
@@ -844,8 +871,16 @@ def find_eurotherm_port(
     order = [preferred] + [n for n in ports_seen if n != preferred]
     result = PortScanResult(com_port=None, ports_seen=ports_seen)
     for com_port in order:
+        if cancel_event is not None and cancel_event.is_set():
+            break
         label = "configured" if com_port == preferred else "scan"
-        attempt = probe_port(com_port, device_address, baud_rate, probe_timeout)
+        attempt = probe_port(
+            com_port,
+            device_address,
+            baud_rate,
+            probe_timeout,
+            cancel_event=cancel_event,
+        )
         result.attempts.append(attempt)
         log('info', f"  COM{com_port} ({label}): {attempt.detail}")
         if attempt.found:

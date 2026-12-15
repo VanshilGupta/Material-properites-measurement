@@ -62,9 +62,14 @@ class _RemoteBase:
         resp.raise_for_status()
         return resp.json()
 
-    def _post(self, path: str, body: dict = None) -> dict:
+    def _post(self, path: str, body: dict = None, timeout: float = None) -> dict:
         url = f"{self._base}/{path}"
-        resp = requests.post(url, headers=self._headers, json=body or {}, timeout=self._req_timeout)
+        resp = requests.post(
+            url,
+            headers=self._headers,
+            json=body or {},
+            timeout=self._req_timeout if timeout is None else timeout,
+        )
         resp.raise_for_status()
         return resp.json()
 
@@ -241,8 +246,10 @@ class RemoteEurothermController(_RemoteBase):
         super().__init__("eurotherm")
         self._connected = False
 
-    def connect(self) -> bool:
-        self._post("connect")
+    def connect(self, cancel_event=None) -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        self._post("connect", timeout=0.5 if cancel_event is not None else None)
         self._connected = True
         print("RemoteEurotherm: connected via instrument server.")
         return True

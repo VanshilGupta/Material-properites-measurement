@@ -133,6 +133,22 @@ python check_instruments.py  # Verify all instruments first
 
 All terminal scripts offer a **simulation mode** prompt — enter `y` to test without hardware.
 
+### Build the Windows executable
+
+Install PyInstaller in the same Python environment as the project, then run
+the release script from the repository (or pass its path from another folder):
+
+```bash
+python -m pip install pyinstaller
+python release.py
+```
+
+This creates `dist/HTSE-I.exe` and places `settings.example.ini` beside it.
+Copy that template to `settings.ini` beside the executable and configure the
+instruments. The machine-specific `settings.ini` from the source checkout is
+not included. Use `python release.py --onedir` for a folder-based package or
+`python release.py --console` to keep a console window open for troubleshooting.
+
 ---
 
 ## 🖥️ GUI Quick Start

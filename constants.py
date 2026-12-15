@@ -81,6 +81,7 @@ DEFAULT_START_TEMP = 50.0    # °C
 DEFAULT_END_TEMP = 200.0     # °C
 DEFAULT_TEMP_STEP = 25.0     # °C
 DEFAULT_RAMP_RATE = 10.0     # °C/min
+MAX_FURNACE_TEMP_C = 500.0  # °C — GUI setpoint and cycle limit
 
 # ============================================================================
 # Sigma (Conductivity) Measurement - Van der Pauw

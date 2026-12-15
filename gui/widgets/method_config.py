@@ -1,5 +1,7 @@
 """Method Configuration panel — experiment mode, cycle direction, measurements."""
 
+import sys
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QGroupBox, QVBoxLayout, QHBoxLayout, QGridLayout,
@@ -23,7 +25,11 @@ class MethodConfigPanel(QGroupBox):
     settings_changed = Signal()
 
     def __init__(self, parent=None):
-        super().__init__("METHOD CONFIGURATION", parent)
+        super().__init__("MEASUREMENT CONFIGURATION", parent)
+        # PyInstaller sets ``sys.frozen`` in packaged builds. Keep developer
+        # testing controls available when running from source, but out of the
+        # user-facing application build.
+        self._developer_controls_visible = not getattr(sys, "frozen", False)
         self._build_ui()
 
     # ── UI construction ──────────────────────────────────────────────────
@@ -167,6 +173,7 @@ class MethodConfigPanel(QGroupBox):
         sim_sep = QFrame()
         sim_sep.setFrameShape(QFrame.Shape.HLine)
         sim_sep.setStyleSheet("background: #404040; max-height: 1px;")
+        sim_sep.setVisible(self._developer_controls_visible)
         vbox.addWidget(sim_sep)
 
         self.chk_simulation = QCheckBox("Simulation mode")
@@ -178,6 +185,7 @@ class MethodConfigPanel(QGroupBox):
         )
         self.chk_simulation.stateChanged.connect(self._on_simulation_toggled)
         self.chk_simulation.stateChanged.connect(self.settings_changed)
+        self.chk_simulation.setVisible(self._developer_controls_visible)
         vbox.addWidget(self.chk_simulation)
 
         self._sim_note = QLabel("No instruments — data is simulated")
@@ -189,6 +197,7 @@ class MethodConfigPanel(QGroupBox):
         test_sep = QFrame()
         test_sep.setFrameShape(QFrame.Shape.HLine)
         test_sep.setStyleSheet("background: #404040; max-height: 1px;")
+        test_sep.setVisible(self._developer_controls_visible)
         vbox.addWidget(test_sep)
 
         self.chk_testing = QCheckBox("Testing Mode")
@@ -198,6 +207,7 @@ class MethodConfigPanel(QGroupBox):
         )
         self.chk_testing.stateChanged.connect(self._on_testing_toggled)
         self.chk_testing.stateChanged.connect(self.settings_changed)
+        self.chk_testing.setVisible(self._developer_controls_visible)
         vbox.addWidget(self.chk_testing)
 
         # Seebeck time row (visible only when testing mode is ON)
@@ -262,10 +272,14 @@ class MethodConfigPanel(QGroupBox):
 
     def _on_testing_toggled(self, state):
         """Show or hide testing-mode parameters."""
-        self._test_time_row.setVisible(bool(state))
+        self._test_time_row.setVisible(
+            self._developer_controls_visible and bool(state)
+        )
 
     def _on_simulation_toggled(self, state):
-        self._sim_note.setVisible(bool(state))
+        self._sim_note.setVisible(
+            self._developer_controls_visible and bool(state)
+        )
 
     # ── Public API ────────────────────────────────────────────────────────
 
@@ -282,8 +296,12 @@ class MethodConfigPanel(QGroupBox):
             "heating_only":         self.is_heating_only(),
             "measure_seebeck":      self.chk_seebeck.isChecked(),
             "measure_conductivity": self.chk_conductivity.isChecked(),
-            "testing_mode":         self.chk_testing.isChecked(),
-            "simulation":           self.chk_simulation.isChecked(),
+            "testing_mode":         (
+                self._developer_controls_visible and self.chk_testing.isChecked()
+            ),
+            "simulation":           (
+                self._developer_controls_visible and self.chk_simulation.isChecked()
+            ),
             "seebeck_time_min":     self.seebeck_time_spin.value(),
             "stability_time_min":   self.stability_time_spin.value(),
         }

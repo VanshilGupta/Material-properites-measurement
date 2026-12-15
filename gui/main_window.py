@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QPixmap
 from PySide6.QtCore import QSettings
+from constants import MAX_FURNACE_TEMP_C
 
 from gui.styles import (
     STYLESHEET, TEXT_SECONDARY, SUCCESS,
@@ -122,17 +123,19 @@ class _MeasurementConfirmDialog(QDialog):
     """
 
     def __init__(self, m_cfg: dict, t_cfg: dict,
-                 sample_name: str, diameter: float, thickness: float,
+                 sample_name: str, shape: str,
+                 diameter: float, thickness: float,
                  current_temp: float = None, output_dir: str = None,
                  parent=None):
         super().__init__(parent)
         self.setWindowTitle("Confirm Measurement")
         self.setModal(True)
         self.setMinimumWidth(400)
-        self._build_ui(m_cfg, t_cfg, sample_name, diameter, thickness,
+        self._build_ui(m_cfg, t_cfg, sample_name, shape, diameter, thickness,
                        current_temp, output_dir)
 
-    def _build_ui(self, m_cfg, t_cfg, name, dia, thk, current_temp, output_dir):
+    def _build_ui(self, m_cfg, t_cfg, name, shape, dia, thk,
+                  current_temp, output_dir):
         root = QVBoxLayout(self)
         root.setContentsMargins(28, 22, 28, 20)
         root.setSpacing(0)
@@ -169,8 +172,9 @@ class _MeasurementConfirmDialog(QDialog):
         sample_grid.setHorizontalSpacing(20)
         sample_grid.setVerticalSpacing(4)
         self._add_row(sample_grid, 0, "Name",      name)
-        self._add_row(sample_grid, 1, "Diameter",  f"{dia:.2f} mm")
-        self._add_row(sample_grid, 2, "Thickness", f"{thk:.2f} mm")
+        self._add_row(sample_grid, 1, "Shape",     shape)
+        self._add_row(sample_grid, 2, "Diameter",  f"{dia:.2f} mm")
+        self._add_row(sample_grid, 3, "Thickness", f"{thk:.2f} mm")
         root.addLayout(sample_grid)
         root.addSpacing(16)
 
@@ -232,18 +236,10 @@ class _MeasurementConfirmDialog(QDialog):
             self._add_row(cycle_grid, 2, "Step",      f"{t_cfg['step']:.0f} °C")
             self._add_row(cycle_grid, 3, "Ramp Rate", f"{t_cfg['rate']:.1f} °C/min")
             self._add_row(cycle_grid, 4, "Direction", direction)
-            tail = _cool_down_tail(t_cfg["start_temp"], t_cfg["stop_temp"],
-                                   m_cfg["heating_only"])
-            if tail:
-                self._add_row(
-                    cycle_grid, 5, "Cool-down",
-                    f"{tail[0]:g} → {tail[-1]:g} °C  "
-                    f"({len(tail)} points, {_COOL_TAIL_STEP_C:g} °C apart)",
-                )
             n_points = len(_cycle_temperatures(
                 t_cfg["start_temp"], t_cfg["stop_temp"], t_cfg["step"],
                 m_cfg["heating_only"]))
-            self._add_row(cycle_grid, 6, "Points", f"{n_points} in total")
+            self._add_row(cycle_grid, 5, "Points", f"{n_points} in total")
             mode_col.addLayout(cycle_grid)
         else:
             mode_col.addWidget(
@@ -483,7 +479,7 @@ class _RunButton(QPushButton):
 class MainWindow(QMainWindow):
     """Top-level application window."""
 
-    WINDOW_TITLE = "Thermoelectric Measurement System"
+    WINDOW_TITLE = "HTSE - I"
 
     def __init__(self):
         super().__init__()
@@ -495,6 +491,8 @@ class MainWindow(QMainWindow):
         self._left_collapsed   = False
         self._saved_left_width = 0   # set properly in showEvent
         self._measurement_running = False
+        self._shutdown_started = False
+        self._shutdown_complete = False
         self._initial_split_done  = False
 
         # Backend
@@ -557,7 +555,7 @@ class MainWindow(QMainWindow):
         logo_path = _ASSET_DIR / "logo.png"
         if logo_path.exists():
             pm = QPixmap(str(logo_path)).scaled(
-                34, 34, Qt.KeepAspectRatio, Qt.SmoothTransformation,
+                42, 42, Qt.KeepAspectRatio, Qt.SmoothTransformation,
             )
             logo_lbl.setPixmap(pm)
         else:
@@ -1031,6 +1029,8 @@ class MainWindow(QMainWindow):
         self.measurement_svc.sigma_completed.connect(self._on_sigma_completed)
         self.measurement_svc.seebeck_fit_ready.connect(self._on_seebeck_fit_ready)
         self.measurement_svc.phase_changed.connect(self._on_phase_changed)
+        self.measurement_svc.stopped.connect(self._request_eurotherm_shutdown)
+        self.eurotherm.shutdown_complete.connect(self._finish_shutdown)
         
         self.measurement_svc.cycle_point_starting.connect(self._on_cycle_point_starting)
         self.measurement_svc.cycle_point_completed.connect(self._on_cycle_point_completed)
@@ -1109,6 +1109,11 @@ class MainWindow(QMainWindow):
         self.status_label.setText("Eurotherm: read failed — check connection")
 
     def _on_set_furnace(self, target_c: float, rate: float):
+        if target_c > MAX_FURNACE_TEMP_C:
+            self._show_error(
+                f"Target temperature cannot exceed {MAX_FURNACE_TEMP_C:.0f} °C"
+            )
+            return
         self.status_label.setText(
             f"Setting furnace \u2192 {target_c:.1f} \u00b0C  "
             f"@ {rate:.1f} \u00b0C/min \u2026"
@@ -1148,13 +1153,28 @@ class MainWindow(QMainWindow):
     # -- GUI Utilities -------------------------------------------------
 
     def _on_stop_ramp(self):
-        """Halt temperature ramping by setting the setpoint to current temp."""
-        curr = getattr(self, "_last_known_temp", 25.0)
-        self._ramp_target = None
-        self._ramp_indicator.setVisible(False)
-        self._stop_ramp_btn.setVisible(False)
+        """Hold near current temperature without exceeding the 500 °C limit."""
+        measured = float(getattr(self, "_last_known_temp", 25.0))
+        curr = min(measured, MAX_FURNACE_TEMP_C)
+        if measured > MAX_FURNACE_TEMP_C:
+            self._ramp_target = curr
+            self._ramp_indicator.setText(
+                f"Cooling to {curr:.1f} °C (500 °C limit)"
+            )
+            self._ramp_indicator.setVisible(True)
+            self._stop_ramp_btn.setVisible(True)
+        else:
+            self._ramp_target = None
+            self._ramp_indicator.setVisible(False)
+            self._stop_ramp_btn.setVisible(False)
         self.eurotherm.set_temperature(curr)
-        self.log_panel.append(f"Ramp stopped at {curr:.1f} \u00b0C")
+        if measured > MAX_FURNACE_TEMP_C:
+            self.log_panel.append(
+                f"Stop Ramp set-point limited to {curr:.1f} °C; "
+                f"current furnace temperature is {measured:.1f} °C"
+            )
+        else:
+            self.log_panel.append(f"Ramp stopped at {curr:.1f} \u00b0C")
         self._update_run_btn_state()
 
     def _on_select_output_folder(self):
@@ -1189,9 +1209,10 @@ class MainWindow(QMainWindow):
 
         diameter  = self.sample_panel.get_diameter()
         thickness = self.sample_panel.get_thickness()
+        shape     = self.sample_panel.get_shape()
 
         dlg = _MeasurementConfirmDialog(
-            m_cfg, t_cfg, name, diameter, thickness,
+            m_cfg, t_cfg, name, shape, diameter, thickness,
             current_temp=getattr(self, "_last_known_temp", None),
             output_dir=self._output_dir,
             parent=self,
@@ -1233,6 +1254,7 @@ class MainWindow(QMainWindow):
 
         config = {
             "sample_name":     name,
+            "shape":           shape,
             "diameter":        diameter,
             "thickness":       thickness,
             "measure_sigma":   m_cfg["measure_conductivity"],
@@ -1265,15 +1287,26 @@ class MainWindow(QMainWindow):
         self.measurement_svc.start(config)
 
     def _on_abort(self):
+        simulation = self.method_panel.get_settings().get("simulation", False)
+        shutdown_note = (
+            "This is a simulated run; no hardware is being controlled."
+            if simulation else
+            "Active measurement outputs will be switched off where possible. "
+            "The Eurotherm will be asked to ramp to 25 °C; the furnace will "
+            "remain hot until it cools."
+        )
         reply = QMessageBox.question(
             self, "Abort Measurement",
-            "Are you sure you want to abort the running measurement?\n\n"
-            "Instruments will be safely shut down.",
+            "Are you sure you want to abort the running measurement?\n\n",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if reply == QMessageBox.Yes:
             self.measurement_svc.request_abort()
-            self.log_panel.append("Abort requested — waiting for safe shutdown …")
+            self.log_panel.append("Abort requested — " + (
+                "stopping simulation …" if simulation else
+                "switching off measurement outputs and requesting "
+                "25 °C furnace set-point …"
+            ))
             self.status_label.setText("Aborting …")
 
     def _on_measurement_finished(self, success: bool, summary: str, metadata: dict):
@@ -1737,11 +1770,35 @@ class MainWindow(QMainWindow):
             )
             if reply != QMessageBox.Yes:
                 return
-        self.measurement_svc.stop()
-        self.eurotherm.stop()
-        QApplication.instance().quit()
+        self._shutdown_services()
+
+    def _shutdown_services(self):
+        """Stop measurements, then request 25 °C without blocking the GUI."""
+        if self._shutdown_started:
+            return
+        self._shutdown_started = True
+        self.status_label.setText(
+            "Closing: stopping measurement and requesting Eurotherm 25 °C …"
+        )
+        self.measurement_svc.stop_async()
+
+    def _request_eurotherm_shutdown(self):
+        """Ask the Eurotherm service to make a short, best-effort 25 °C write."""
+        self.eurotherm.shutdown_at_temperature(25.0)
+
+    def _finish_shutdown(self):
+        """Close the window once background shutdown work has ended."""
+        if self._shutdown_complete:
+            return
+        self._shutdown_complete = True
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def closeEvent(self, event):
-        self.measurement_svc.stop()
-        self.eurotherm.stop()
-        event.accept()
+        if self._shutdown_complete:
+            event.accept()
+            return
+        event.ignore()
+        self._shutdown_services()

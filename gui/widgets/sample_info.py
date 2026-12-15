@@ -1,12 +1,12 @@
 """
 Sample Information Panel.
 
-Collects: sample name, diameter (mm), and thickness (mm).
+Collects: sample name, shape, diameter (mm), and thickness (mm).
 """
 
 from PySide6.QtWidgets import (
     QGroupBox, QVBoxLayout, QHBoxLayout, QFormLayout,
-    QLineEdit, QLabel, QSizePolicy,
+    QLineEdit, QLabel, QSizePolicy, QRadioButton, QButtonGroup,
 )
 from PySide6.QtGui import QDoubleValidator
 from PySide6.QtCore import Signal, Qt
@@ -42,6 +42,25 @@ class SampleInfoPanel(QGroupBox):
         self.name_edit.setMaximumWidth(460)
         form.addRow("Name:", self.name_edit)
 
+        # ── Shape ────────────────────────────────────────────────────────
+        self.circle_radio = QRadioButton("Circle")
+        self.square_radio = QRadioButton("Square")
+        self.circle_radio.setCursor(Qt.PointingHandCursor)
+        self.square_radio.setCursor(Qt.PointingHandCursor)
+        self.circle_radio.setChecked(True)
+
+        self._shape_group = QButtonGroup(self)
+        self._shape_group.setExclusive(True)
+        self._shape_group.addButton(self.circle_radio)
+        self._shape_group.addButton(self.square_radio)
+
+        shape_row = QHBoxLayout()
+        shape_row.setSpacing(12)
+        shape_row.addWidget(self.circle_radio)
+        shape_row.addWidget(self.square_radio)
+        shape_row.addStretch()
+        form.addRow("Shape:", shape_row)
+
         # ── Diameter + Thickness on one row ──────────────────────────────
         # Both inputs are fixed-width numeric fields; trailing stretch ensures
         # the row never overflows past the Name field's right edge.
@@ -49,7 +68,7 @@ class SampleInfoPanel(QGroupBox):
         self.diameter_edit.setPlaceholderText("e.g. 5.00")
         self.diameter_edit.setValidator(QDoubleValidator(0.001, 100.0, 2))
         self.diameter_edit.setFixedWidth(110)
-        self.diameter_edit.setToolTip("Sample diameter in millimetres")
+        self.diameter_edit.setToolTip("Sample effective dia`meter in millimetres")
 
         self.thickness_edit = QLineEdit()
         self.thickness_edit.setPlaceholderText("e.g. 2.00")
@@ -72,7 +91,7 @@ class SampleInfoPanel(QGroupBox):
         # label never drifts right past the Name field's right edge.
         dim_row.addStretch()
 
-        form.addRow("Diameter:", dim_row)
+        form.addRow("Eff. Diameter:", dim_row)
 
         vbox.addLayout(form)
 
@@ -82,6 +101,12 @@ class SampleInfoPanel(QGroupBox):
         self.name_edit.textChanged.connect(self._emit_change)
         self.diameter_edit.textChanged.connect(self._emit_change)
         self.thickness_edit.textChanged.connect(self._emit_change)
+        self.circle_radio.toggled.connect(self._on_shape_toggled)
+        self.square_radio.toggled.connect(self._on_shape_toggled)
+
+    def _on_shape_toggled(self, checked: bool):
+        if checked:
+            self._emit_change()
 
     def _emit_change(self):
         self.sample_changed.emit(
@@ -94,6 +119,9 @@ class SampleInfoPanel(QGroupBox):
 
     def get_sample_name(self) -> str:
         return self.name_edit.text().strip()
+
+    def get_shape(self) -> str:
+        return "Circle" if self.circle_radio.isChecked() else "Square"
 
     def get_diameter(self) -> float:
         try:

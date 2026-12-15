@@ -733,8 +733,7 @@ class _MeasurementWorker(QObject):
                     _current_temp = 0.0   # keeps the summary dialog from showing one
                     raise RuntimeError(
                         "Could not read the temperature from the DAQ thermocouple "
-                        "or the Eurotherm — measurement NOT started (no data "
-                        "would be recorded under a made-up temperature). Check "
+                        "or the Eurotherm — measurement NOT started. Check "
                         "the instruments and try again."
                     )
                 self._log(f"Current temperature: {_current_temp:.1f} °C  (from {source})")
@@ -820,6 +819,7 @@ class _MeasurementWorker(QObject):
 
         except MeasurementAborted:
             self._log("Measurement ABORTED by user")
+            self._cool_down_after_single_abort(_real_sleep)
             self.status_message.emit("Measurement aborted")
             self._finalize_loggers(global_logger, temp_logger, "User aborted")
             self._set_instruments("idle")
@@ -1210,6 +1210,29 @@ class _MeasurementWorker(QObject):
         except Exception:
             return None
 
+    def _cool_down_after_single_abort(self, real_sleep):
+        """Request a 25 °C set-point after a current-temperature abort."""
+        if self._simulation:
+            self._cool_down_furnace(None, real_sleep)
+            return
+
+        furnace = self._connected_furnace()
+        if furnace is None and self._furnace is not None:
+            try:
+                if self._furnace.connect_blocking():
+                    furnace = self._furnace.controller
+            except Exception as exc:
+                self._log(f"⚠ Could not connect to Eurotherm for cool-down ({exc})")
+
+        if furnace is None:
+            self._log(
+                "⚠ Could not request 25 °C cool-down — Eurotherm is unavailable; "
+                "SET THE FURNACE MANUALLY"
+            )
+            return
+
+        self._cool_down_furnace(furnace, real_sleep)
+
     def _read_actual_temperature(self, sources):
         """Read the temperature from the first source that gives a real value.
 
@@ -1329,6 +1352,7 @@ class MeasurementService(QObject):
     seebeck_fit_ready    = Signal(dict)
     phase_changed        = Signal(str)
     measurement_finished = Signal(bool, str, dict)
+    stopped = Signal()
     
     # Cycle mode hooks
     cycle_point_starting = Signal(int, float)             # (index, target_temp)
@@ -1362,6 +1386,7 @@ class MeasurementService(QObject):
         self._worker.measurement_finished.connect(self.measurement_finished)
         self._worker.cycle_point_starting.connect(self.cycle_point_starting)
         self._worker.cycle_point_completed.connect(self.cycle_point_completed)
+        self._thread.finished.connect(self._on_thread_stopped)
 
         # Wire the run request.
         self._request_run.connect(self._worker.run)
@@ -1384,6 +1409,18 @@ class MeasurementService(QObject):
         if self._thread.isRunning():
             self._thread.quit()
             self._thread.wait(5000)
+
+    def stop_async(self):
+        """Request shutdown without blocking the GUI thread."""
+        self._worker.request_abort()
+        if self._thread.isRunning():
+            self._thread.quit()
+        else:
+            self.stopped.emit()
+
+    @Slot()
+    def _on_thread_stopped(self):
+        self.stopped.emit()
 
     @property
     def is_running(self) -> bool:

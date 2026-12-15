@@ -43,6 +43,7 @@ connection_changed : bool
 from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
 import sys
 import pathlib
+import threading
 
 # Make the project root importable so we can reuse eurotherm_control.py
 _project_root = str(pathlib.Path(__file__).resolve().parent.parent.parent)
@@ -84,12 +85,14 @@ class _EurothermWorker(QObject):
     set_point_reached       = Signal(float)
     error_occurred          = Signal(str)
     connection_changed      = Signal(bool)
+    shutdown_request_finished = Signal()
 
     def __init__(self):
         super().__init__()
         # get_eurotherm() returns EurothermController (local) or
         # RemoteEurothermController (remote) depending on REMOTE_MODE.
         self._controller = get_eurotherm()
+        self._connect_cancel_event = threading.Event()
         # _polling flag controls whether single-shot reschedule continues.
         self._polling: bool = False
 
@@ -99,7 +102,9 @@ class _EurothermWorker(QObject):
     def connect_to_furnace(self):
         """Open the serial port and begin periodic temperature polling."""
         try:
-            ok = self._controller.connect()
+            ok = self._controller.connect(
+                cancel_event=self._connect_cancel_event
+            )
             self.connection_changed.emit(ok)
             if ok:
                 # Emit one immediate reading so the UI updates right away.
@@ -150,6 +155,55 @@ class _EurothermWorker(QObject):
             self.error_occurred.emit(str(exc))
 
     @Slot(float)
+    def set_shutdown_temperature(self, target: float):
+        """Best-effort final set-point without reconnecting or waiting long."""
+        connected = False
+        try:
+            connected = bool(self._controller.is_connected())
+            if not connected:
+                self.error_occurred.emit(
+                    f"Eurotherm is not connected; skipping the {target:.1f} °C "
+                    "shutdown request"
+                )
+                return
+
+            # Shutdown must not wait on the normal long instrument timeout.
+            # Local serial and remote HTTP controllers expose these timeout
+            # values on their active connection/client objects.
+            serial_port = getattr(self._controller, "serial", None)
+            if serial_port is not None and hasattr(serial_port, "timeout"):
+                serial_port.timeout = min(
+                    float(serial_port.timeout or 0.4), 0.4
+                )
+                reconfigure = getattr(serial_port, "_reconfigure_port", None)
+                if callable(reconfigure):
+                    try:
+                        reconfigure()
+                    except Exception:
+                        pass
+            elif hasattr(self._controller, "_req_timeout"):
+                self._controller._req_timeout = min(
+                    float(self._controller._req_timeout), 0.4
+                )
+
+            ok = self._controller.set_temperature(target)
+            if ok is False:
+                self.error_occurred.emit(
+                    f"Failed to request shutdown set-point {target:.1f} °C"
+                )
+            else:
+                self.set_point_reached.emit(target)
+        except Exception as exc:
+            self.error_occurred.emit(
+                f"Could not request shutdown set-point: {exc}"
+            )
+        finally:
+            self._stop_polling()
+            if connected:
+                self.disconnect_from_furnace()
+            self.shutdown_request_finished.emit()
+
+    @Slot(float)
     def set_ramp_rate(self, rate: float):
         """Set the furnace ramp rate in °C/min."""
         try:
@@ -193,6 +247,10 @@ class _EurothermWorker(QObject):
         """Signal the polling chain to stop after the current read."""
         self._polling = False
 
+    def cancel_pending_connection(self):
+        """Ask an in-progress port scan/connection attempt to stop."""
+        self._connect_cancel_event.set()
+
 
 # =====================================================================
 # Service (public API — lives on the GUI thread)
@@ -216,6 +274,7 @@ class EurothermService(QObject):
     set_point_reached       = Signal(float)
     error_occurred          = Signal(str)
     connection_changed      = Signal(bool)
+    shutdown_complete       = Signal()
 
     # Private signals used to invoke worker slots across threads.
     # Qt delivers these via the worker thread's event loop (queued).
@@ -225,6 +284,7 @@ class EurothermService(QObject):
     _request_set_temp = Signal(float)
     _request_set_rate = Signal(float)
     _request_read_temp = Signal()
+    _request_shutdown_temp = Signal(float)
 
     def __init__(self, parent: QObject = None):
         super().__init__(parent)
@@ -250,6 +310,12 @@ class EurothermService(QObject):
         self._request_set_temp.connect(self._worker.set_temperature)
         self._request_set_rate.connect(self._worker.set_ramp_rate)
         self._request_read_temp.connect(self._worker.read_temperature)
+        self._request_shutdown_temp.connect(self._worker.set_shutdown_temperature)
+        self._worker.shutdown_request_finished.connect(
+            self._on_shutdown_request_finished
+        )
+        self._thread.finished.connect(self._on_thread_finished)
+        self._shutdown_pending = False
 
     # -- public methods (safe to call from any thread) ---------------------
 
@@ -257,6 +323,7 @@ class EurothermService(QObject):
         """Start the background thread and connect to the furnace."""
         if self._thread.isRunning():
             return
+        self._worker._connect_cancel_event.clear()
         self._thread.start()
         # Emit a signal; Qt queues it for the worker's event loop.
         self._request_connect.emit()
@@ -268,6 +335,38 @@ class EurothermService(QObject):
         self._request_disconnect.emit()
         self._thread.quit()
         self._thread.wait(3000)
+
+    def shutdown_at_temperature(self, target_celsius: float):
+        """Try a final set-point asynchronously, then stop the service."""
+        if self._shutdown_pending:
+            return
+        self._shutdown_pending = True
+
+        # Do not reconnect on exit: an unavailable controller must not make
+        # application shutdown wait for a port scan or connection timeout.
+        if not self._worker._controller.is_connected():
+            self._worker.cancel_pending_connection()
+            if self._thread.isRunning():
+                self._thread.quit()
+            else:
+                self._shutdown_pending = False
+                self.shutdown_complete.emit()
+            return
+
+        if not self._thread.isRunning():
+            self._worker._connect_cancel_event.clear()
+            self._thread.start()
+        self._request_shutdown_temp.emit(float(target_celsius))
+
+    @Slot()
+    def _on_shutdown_request_finished(self):
+        self._thread.quit()
+
+    @Slot()
+    def _on_thread_finished(self):
+        if self._shutdown_pending:
+            self._shutdown_pending = False
+            self.shutdown_complete.emit()
 
     def set_temperature(self, target_celsius: float):
         """Request the furnace to ramp to *target_celsius* °C."""

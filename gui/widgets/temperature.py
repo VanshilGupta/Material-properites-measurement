@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
     QGroupBox, QVBoxLayout, QHBoxLayout,
     QLabel, QDoubleSpinBox, QPushButton, QSizePolicy,
 )
+from constants import MAX_FURNACE_TEMP_C
 
 # Fixed pixel width for every label in the cycle-settings rows.
 # Both columns of labels share this width so the spinboxes always
@@ -46,13 +47,16 @@ class TemperatureProfilePanel(QGroupBox):
         target_row.setSpacing(8)
 
         self.target_spin = QDoubleSpinBox()
-        self.target_spin.setRange(25.0, 1500.0)
+        self.target_spin.setRange(25.0, MAX_FURNACE_TEMP_C)
         self.target_spin.setValue(350.0)
         self.target_spin.setSuffix("  \u00b0C")
         self.target_spin.setDecimals(1)
         self.target_spin.setFixedWidth(120)
         self.target_spin.setCursor(Qt.PointingHandCursor)
-        self.target_spin.setToolTip("Target temperature for the Eurotherm controller")
+        self.target_spin.setToolTip(
+            f"Target temperature for the Eurotherm controller "
+            f"(maximum {MAX_FURNACE_TEMP_C:.0f} °C)"
+        )
 
         self.set_btn = QPushButton("SET")
         self.set_btn.setCursor(Qt.PointingHandCursor)
@@ -106,12 +110,14 @@ class TemperatureProfilePanel(QGroupBox):
             return lbl, sp
 
         start_lbl, self.start_spin = _spin(
-            "Start:", 25.0, 1500.0, 50.0, "  \u00b0C",
-            "Start temperature of the measurement cycle",
+            "Start:", 25.0, MAX_FURNACE_TEMP_C, 50.0, "  \u00b0C",
+            f"Start temperature of the measurement cycle "
+            f"(maximum {MAX_FURNACE_TEMP_C:.0f} °C)",
         )
         stop_lbl, self.stop_spin = _spin(
-            "Stop:", 25.0, 1500.0, 200.0, "  \u00b0C",
-            "Stop temperature of the measurement cycle",
+            "Stop:", 25.0, MAX_FURNACE_TEMP_C, 200.0, "  \u00b0C",
+            f"Stop temperature of the measurement cycle "
+            f"(maximum {MAX_FURNACE_TEMP_C:.0f} °C)",
         )
         step_lbl, self.step_spin = _spin(
             "Step:", 1.0, 200.0, 25.0, "  \u00b0C",
