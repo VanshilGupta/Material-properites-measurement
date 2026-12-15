@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
     QFileDialog, QButtonGroup,
 )
 from PySide6.QtGui import QPixmap
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, QTimer
 from constants import MAX_FURNACE_TEMP_C
 
 from gui.styles import (
@@ -491,6 +491,8 @@ class MainWindow(QMainWindow):
         self._left_collapsed   = False
         self._saved_left_width = 0   # set properly in showEvent
         self._measurement_running = False
+        self._checking_instruments = False
+        self._cycle_using_furnace = False
         self._shutdown_started = False
         self._shutdown_complete = False
         self._initial_split_done  = False
@@ -502,9 +504,9 @@ class MainWindow(QMainWindow):
 
         # Instrument status tracking
         self._instrument_states: dict[str, str] = {
-            "Eurotherm": "disconnected",
-            "Power Supply": "idle",
-            "Multimeter": "idle",
+            "Eurotherm": "checking",
+            "Power Supply": "checking",
+            "Multimeter": "checking",
         }
 
         # Ramp state tracking
@@ -537,6 +539,10 @@ class MainWindow(QMainWindow):
         # the UI; if the furnace is unreachable an error_occurred signal
         # will update the log & status bar automatically.
         self.eurotherm.start()
+        self._instrument_poll = QTimer(self)
+        self._instrument_poll.timeout.connect(self._check_idle_instruments)
+        self._instrument_poll.start(10_000)
+        self._check_idle_instruments()
 
     # ==================================================================
     # Top Bar
@@ -982,6 +988,7 @@ class MainWindow(QMainWindow):
 
             sb.addPermanentWidget(dot)
             sb.addPermanentWidget(lbl)
+            self._refresh_instrument_dot(name, self._instrument_states[name])
 
         # Right-side padding so the last label doesn't sit against the edge
         end_spacer = QLabel("")
@@ -1023,6 +1030,7 @@ class MainWindow(QMainWindow):
             lambda msg: self.status_label.setText(msg)
         )
         self.measurement_svc.instrument_status.connect(self._on_instrument_status)
+        self.measurement_svc.measurement_started.connect(self._on_measurement_started)
         self.measurement_svc.measurement_finished.connect(self._on_measurement_finished)
         self.measurement_svc.seebeck_data_point.connect(self._on_seebeck_data_point)
         self.measurement_svc.sigma_data_point.connect(self._on_sigma_data_point)
@@ -1089,6 +1097,7 @@ class MainWindow(QMainWindow):
             self.run_btn.setToolTip("Cannot start:\n" + "\n".join(reasons))
 
     def _update_current_temp(self, temp_c: float):
+        self._on_instrument_status("Eurotherm", "idle")
         self._last_known_temp = temp_c
         self.current_temp_lbl.setText(f"{temp_c:.1f}  \u00b0C")
         # Ramp indicator auto-clear when arrived
@@ -1098,10 +1107,12 @@ class MainWindow(QMainWindow):
                 self._ramp_indicator.setVisible(False)
                 self._stop_ramp_btn.setVisible(False)
                 self._ramp_target = None
+                self._refresh_furnace_status()
                 self._update_run_btn_state()
 
     def _on_temp_read_failed(self):
         """Called when the controller responded but returned no usable value."""
+        self._on_instrument_status("Eurotherm", "disconnected")
         self.log_panel.append(
             "[Eurotherm] \u26a0 Temperature read failed — "
             "no valid response from controller"
@@ -1120,6 +1131,7 @@ class MainWindow(QMainWindow):
         )
         # Update Ramp UI
         self._ramp_target = target_c
+        self._refresh_furnace_status()
         msg = f"\u2b06 Ramping \u2192 {target_c:.1f} \u00b0C" if target_c > getattr(self,("_last_known_temp"), 0) else f"\u2b07 Cooling \u2192 {target_c:.1f} \u00b0C"
         self._ramp_indicator.setText(msg)
         self._ramp_indicator.setVisible(True)
@@ -1144,7 +1156,8 @@ class MainWindow(QMainWindow):
         msg = f"Eurotherm {state}"
         self.status_label.setText(msg)
         self.log_panel.append(msg)
-        self._on_instrument_status("Eurotherm", state)
+        if not connected:
+            self._on_instrument_status("Eurotherm", "disconnected")
 
     def _show_error(self, msg: str):
         self.status_label.setText(f"Error: {msg}")
@@ -1167,6 +1180,7 @@ class MainWindow(QMainWindow):
             self._ramp_target = None
             self._ramp_indicator.setVisible(False)
             self._stop_ramp_btn.setVisible(False)
+        self._refresh_furnace_status()
         self.eurotherm.set_temperature(curr)
         if measured > MAX_FURNACE_TEMP_C:
             self.log_panel.append(
@@ -1193,6 +1207,8 @@ class MainWindow(QMainWindow):
 
     def _on_run(self):
         """Validate inputs, show confirmation dialog, then start the measurement."""
+        if self._measurement_running or self._checking_instruments or self._shutdown_started:
+            return
         name = self.sample_panel.get_sample_name()
         if not name:
             QMessageBox.warning(self, "Missing Name",
@@ -1220,28 +1236,6 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
-        # ── Operator confirmed — build log summary and kick off the run ──
-        meas_names = []
-        if m_cfg["measure_conductivity"]:
-            meas_names.append("σ")
-        if m_cfg["measure_seebeck"]:
-            meas_names.append("Seebeck")
-
-        mode_info = (
-            f"cycle {t_cfg['start_temp']:.0f}→{t_cfg['stop_temp']:.0f} °C"
-            if m_cfg["cycle_mode"]
-            else "current temperature"
-        )
-        self.log_panel.append(
-            f"Starting — {name}  |  {', '.join(meas_names)} at {mode_info}"
-            + ("  |  SIMULATION" if m_cfg.get("simulation") else "")
-        )
-        self._set_running(True)
-        # With both measured, the view switches between them automatically;
-        # the switcher lets the operator see the other one meanwhile.  It
-        # stays up after the run so both results can be browsed.
-        self._graph_switch_row.setVisible(len(meas_names) == 2)
-
         # Resolve seebeck experiment time (testing mode or default)
         if m_cfg.get("testing_mode", False):
             seebeck_time = m_cfg.get("seebeck_time_min", 8.0) * 60.0
@@ -1264,29 +1258,62 @@ class MainWindow(QMainWindow):
             "simulation":      bool(m_cfg.get("simulation")),
         }
 
-        # Clear cycle summary graphs
-        self._summary_seebeck.clear()
-        self._summary_sigma.clear()
-        self._cycle_targets = []
-        self._cycle_point_index = 0
-        self.graph_sigma_vs_temp.clear_data()
-        self.graph_seebeck_vs_temp.clear_data()
-
         # Cycle mode: generate temperature list and add cycle params
         if m_cfg["cycle_mode"]:
             config["cycle_mode"]      = True
+            config["start_temp"]      = t_cfg["start_temp"]
+            config["stop_temp"]       = t_cfg["stop_temp"]
             config["temperatures"]    = _cycle_temperatures(
                 t_cfg["start_temp"], t_cfg["stop_temp"], t_cfg["step"],
                 m_cfg["heating_only"],
             )
-            self._cycle_targets = config["temperatures"]
             config["rate"]            = t_cfg["rate"]
             config["stability_time"]  = stability_time
             config["heating_only"]    = m_cfg["heating_only"]
 
+        self._checking_instruments = True
+        self._set_run_controls_busy(True)
+        self.status_label.setText(
+            "Starting simulation …" if config["simulation"]
+            else "Checking instrument connections …"
+        )
         self.measurement_svc.start(config)
 
+    def _on_measurement_started(self, config: dict):
+        if self._shutdown_started:
+            return
+        self._checking_instruments = False
+        self._set_running(True)
+        self._cycle_using_furnace = config.get("cycle_mode", False) and not config["simulation"]
+        self._refresh_furnace_status()
+
+        meas_names = []
+        if config["measure_sigma"]:
+            meas_names.append("σ")
+        if config["measure_seebeck"]:
+            meas_names.append("Seebeck")
+        targets = config.get("temperatures", [])
+        mode_info = (
+            f"cycle {config['start_temp']:.0f}→{config['stop_temp']:.0f} °C"
+            if config.get("cycle_mode") else "current temperature"
+        )
+        self.log_panel.append(
+            f"Starting — {config['sample_name']}  |  {', '.join(meas_names)} at {mode_info}"
+            + ("  |  SIMULATION" if config["simulation"] else "")
+        )
+        self._graph_switch_row.setVisible(len(meas_names) == 2)
+        self._summary_seebeck.clear()
+        self._summary_sigma.clear()
+        self._cycle_targets = targets
+        self._cycle_point_index = 0
+        self.graph_sigma_vs_temp.clear_data()
+        self.graph_seebeck_vs_temp.clear_data()
+
     def _on_abort(self):
+        if self._checking_instruments:
+            self.measurement_svc.request_abort()
+            self.status_label.setText("Cancelling start …")
+            return
         simulation = self.method_panel.get_settings().get("simulation", False)
         shutdown_note = (
             "This is a simulated run; no hardware is being controlled."
@@ -1311,7 +1338,21 @@ class MainWindow(QMainWindow):
 
     def _on_measurement_finished(self, success: bool, summary: str, metadata: dict):
         """Called when the measurement worker finishes (success or abort)."""
+        if self._shutdown_started:
+            return
+        self._checking_instruments = False
         self._set_running(False)
+        self._cycle_using_furnace = False
+        self._refresh_furnace_status()
+
+        if metadata.get("connection_failed"):
+            self._show_error(summary)
+            QMessageBox.warning(self, "Instrument Connection Failed", summary)
+            return
+        if metadata.get("start_cancelled"):
+            self.status_label.setText(summary)
+            return
+
         self._mark_live_graph(None)
 
         # Auto-export summary if we just finished a cycle
@@ -1331,17 +1372,8 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def _set_running(self, running: bool):
-        """Toggle run/abort buttons and lock or unlock all user-editable controls."""
         self._measurement_running = running
-        self.run_btn.setVisible(not running)
-        self.abort_btn.setVisible(running)
-
-        # Lock the entire configuration area while a run is in progress.
-        # Graphs (right panel) and splitters remain interactive.
-        self.sample_panel.setEnabled(not running)
-        self.method_panel.setEnabled(not running)
-        self.temp_panel.setEnabled(not running)
-        self._folder_btn.setEnabled(not running)
+        self._set_run_controls_busy(running)
 
         # Clear graphs at the start of a new run so old data doesn't persist.
         if running:
@@ -1355,6 +1387,14 @@ class MainWindow(QMainWindow):
             if self._fit_graph_added:
                 self.graph_fit.setParent(None)
                 self._fit_graph_added = False
+
+    def _set_run_controls_busy(self, busy: bool):
+        self.run_btn.setVisible(not busy)
+        self.abort_btn.setVisible(busy)
+        self.sample_panel.setEnabled(not busy)
+        self.method_panel.setEnabled(not busy)
+        self.temp_panel.setEnabled(not busy)
+        self._folder_btn.setEnabled(not busy)
 
     def _point_is_heating(self) -> bool:
         """True when this cycle point is on the way up, false on the way down.
@@ -1737,15 +1777,29 @@ class MainWindow(QMainWindow):
     def _on_instrument_status(self, name: str, state: str):
         """Update the coloured dot and tooltip for an instrument."""
         self._instrument_states[name] = state
-        self._refresh_instrument_dot(name, state)
+        if name == "Eurotherm":
+            self._refresh_furnace_status()
+        else:
+            self._refresh_instrument_dot(name, state)
+
+    def _refresh_furnace_status(self):
+        state = self._instrument_states["Eurotherm"]
+        if state == "idle" and (self._cycle_using_furnace or self._ramp_target is not None):
+            state = "active"
+        self._refresh_instrument_dot("Eurotherm", state)
+
+    def _check_idle_instruments(self):
+        if (not self._shutdown_started and not self._checking_instruments
+                and not self._measurement_running
+                and not self.method_panel.get_settings()["simulation"]):
+            self.measurement_svc.check_idle_instruments()
 
     def _refresh_instrument_dot(self, name: str, state: str):
         """Set dot colour based on state."""
         colour_map = {
-            "disconnected": BORDER,       # grey
-            "connected":    SUCCESS,      # green
-            "idle":         SUCCESS,      # green
-            "active":       ACCENT,       # blue (measuring)
+            "disconnected": DANGER,
+            "idle":         TEXT_SECONDARY,
+            "active":       SUCCESS,
         }
         colour = colour_map.get(state, BORDER)
         dot = self._inst_dots.get(name)
@@ -1762,10 +1816,12 @@ class MainWindow(QMainWindow):
     # -- Exit / close ------------------------------------------------------
 
     def _on_exit(self):
-        if self._measurement_running:
+        if self._measurement_running or self._checking_instruments:
+            message = ("A measurement is in progress. Exit anyway?" if self._measurement_running
+                       else "The app is checking instrument connections. Exit anyway?")
             reply = QMessageBox.question(
                 self, "Measurement Running",
-                "A measurement is in progress. Exit anyway?",
+                message,
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
             )
             if reply != QMessageBox.Yes:
@@ -1777,6 +1833,7 @@ class MainWindow(QMainWindow):
         if self._shutdown_started:
             return
         self._shutdown_started = True
+        self._instrument_poll.stop()
         self.status_label.setText(
             "Closing: stopping measurement and requesting Eurotherm 25 °C …"
         )

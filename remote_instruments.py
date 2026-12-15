@@ -91,10 +91,17 @@ class _RemoteResource(_RemoteBase):
     prefix is either "daq" or "ps".
     """
 
-    def __init__(self, prefix: str, resource_string: str):
+    def __init__(
+        self, prefix: str, resource_string: str, *,
+        timeout_ms: int | None = None, open_timeout_ms: int | None = None,
+    ):
         super().__init__(prefix)
         self._resource_string = resource_string
-        self._post("connect")   # ensure server-side connection is live
+        if timeout_ms is not None:
+            self._req_timeout = timeout_ms / 1000
+        self._post("connect", timeout=(
+            open_timeout_ms / 1000 if open_timeout_ms is not None else None
+        ))
 
     # pyvisa-compatible API ---------------------------------------------------
 
@@ -142,14 +149,19 @@ class RemoteResourceManager:
     def list_resources(self) -> tuple:
         return tuple(self._RESOURCE_MAP.keys())
 
-    def open_resource(self, resource_string: str) -> _RemoteResource:
+    def open_resource(
+        self, resource_string: str, *,
+        timeout: int | None = None, open_timeout: int | None = None,
+    ) -> _RemoteResource:
         prefix = self._RESOURCE_MAP.get(resource_string)
         if prefix is None:
             raise ValueError(
                 f"RemoteResourceManager: unknown resource '{resource_string}'. "
                 f"Known: {list(self._RESOURCE_MAP.keys())}"
             )
-        return _RemoteResource(prefix, resource_string)
+        return _RemoteResource(
+            prefix, resource_string, timeout_ms=timeout, open_timeout_ms=open_timeout,
+        )
 
 
 # ── DAQ proxy ─────────────────────────────────────────────────────────────────

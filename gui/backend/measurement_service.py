@@ -47,12 +47,14 @@ from output_manager import (                                # noqa: E402
 )
 from measure_sigma import (                                 # noqa: E402
     TEMPERATURE_FAILED_TEXT, MeasurementAborted,
+    _make_resource_manager,
     measure_sigma_with_sample_temperature, record_sample_temperature,
     save_iteration_data_to_csv,
 )
 from master_file import append_master_row, master_file_path  # noqa: E402
 from seebeck_measurement import SeebeckMeasurement           # noqa: E402
 from constants import (                                     # noqa: E402
+    DAQ_RESOURCE, PS_RESOURCE,
     is_valid_temperature, read_current_temperature,
     read_sigma_sample_temperature,
 )
@@ -66,6 +68,8 @@ from simulation import (                                     # noqa: E402
 # Instrument name constants (avoids duplicating literals).
 _INST_PS  = "Power Supply"
 _INST_DAQ = "Multimeter"
+_INST_FURNACE = "Eurotherm"
+_PROBE_TIMEOUT_MS = 2000
 
 # Furnace set-point applied whenever a temperature cycle ends (°C).
 _COOL_DOWN_TEMP_C = 25.0
@@ -139,6 +143,8 @@ class _MeasurementWorker(QObject):
     cycle_point_starting = Signal(int, float)             # (index, target_temp)
     cycle_point_completed = Signal(float, object, object, str) # (actual_temp, sigma_res, seebeck_res, temp_folder)
     measurement_finished = Signal(bool, str, dict)  # (success, summary, metadata)
+    measurement_started = Signal(dict)
+    idle_check_finished = Signal()
 
     def __init__(self, furnace=None):
         super().__init__()
@@ -212,8 +218,85 @@ class _MeasurementWorker(QObject):
 
     def _set_instruments(self, state: str):
         """Emit status for both Power Supply and Multimeter."""
-        self.instrument_status.emit(_INST_PS, state)
-        self.instrument_status.emit(_INST_DAQ, state)
+        if not self._simulation:
+            self.instrument_status.emit(_INST_PS, state)
+            self.instrument_status.emit(_INST_DAQ, state)
+
+    def _probe_meter_and_supply(self, *, for_run: bool = False) -> list[str]:
+        """Check communication with a read-only identity query on each device."""
+        instruments = ((_INST_DAQ, DAQ_RESOURCE), (_INST_PS, PS_RESOURCE))
+        try:
+            manager = _make_resource_manager()
+        except Exception as exc:
+            if for_run:
+                self._log(f"Instrument connection check failed: {exc}")
+            self.instrument_status.emit(_INST_DAQ, "disconnected")
+            self.instrument_status.emit(_INST_PS, "disconnected")
+            return [_INST_DAQ, _INST_PS]
+
+        unavailable: list[str] = []
+        for name, address in instruments:
+            if QThread.currentThread().isInterruptionRequested() or (for_run and self.aborted):
+                break
+            resource = None
+            try:
+                resource = manager.open_resource(
+                    address, open_timeout=_PROBE_TIMEOUT_MS, timeout=_PROBE_TIMEOUT_MS,
+                )
+                if QThread.currentThread().isInterruptionRequested() or (for_run and self.aborted):
+                    break
+                if not resource.query("*IDN?").strip():
+                    raise RuntimeError("No identity response")
+            except Exception as exc:
+                unavailable.append(name)
+                self.instrument_status.emit(name, "disconnected")
+                if for_run:
+                    self._log(f"{name}: connection check failed ({exc})")
+            else:
+                self.instrument_status.emit(name, "idle")
+            finally:
+                if resource is not None:
+                    try:
+                        resource.close()
+                    except Exception as exc:
+                        if for_run:
+                            self._log(f"{name}: could not close the check session ({exc})")
+        return unavailable
+
+    @Slot()
+    def check_idle_instruments(self):
+        try:
+            self._probe_meter_and_supply()
+        finally:
+            self.idle_check_finished.emit()
+
+    def _check_required_instruments(self, cycle: bool) -> list[str]:
+        unavailable = self._probe_meter_and_supply(for_run=True)
+        if cycle and not self.aborted:
+            try:
+                reachable = self._furnace is not None and self._furnace.connect_blocking()
+                if not reachable or not is_valid_temperature(
+                    self._furnace.controller.read_temperature()
+                ):
+                    raise RuntimeError("No valid temperature response")
+            except Exception as exc:
+                self._log(f"Eurotherm: connection check failed ({exc})")
+                self.instrument_status.emit(_INST_FURNACE, "disconnected")
+                unavailable.append(_INST_FURNACE)
+            else:
+                self.instrument_status.emit(_INST_FURNACE, "idle")
+        return unavailable
+
+    def _read_daq_temperature(self):
+        self.instrument_status.emit(_INST_DAQ, "active")
+        temperature = None
+        try:
+            temperature = read_current_temperature()
+            return temperature
+        finally:
+            self.instrument_status.emit(_INST_DAQ, "idle")
+            if not self.aborted and not is_valid_temperature(temperature):
+                self._probe_meter_and_supply()
 
     def _post_measurement_hold(self, which: str):
         """Pause after a measurement. Real runs wait 10 s; simulation does not."""
@@ -273,6 +356,7 @@ class _MeasurementWorker(QObject):
         def _sigma_progress(iter_data: dict):
             self.sigma_data_point.emit(iter_data)
 
+        results = None
         try:
             self._log(f"Sample: {thickness} mm × {diameter} mm  |  5 VDP iterations")
             if config.get("simulation"):
@@ -348,6 +432,8 @@ class _MeasurementWorker(QObject):
             return None
         finally:
             self._set_instruments("idle")
+            if not self._simulation and not self.aborted and not results:
+                self._probe_meter_and_supply()
 
     # ── seebeck sub-routine ──────────────────────────────────────────────
 
@@ -366,6 +452,7 @@ class _MeasurementWorker(QObject):
         filename = f"{sample_name}_{current_temp:.1f}C"
         self._log(f"Duration: {seebeck_time/60:.1f} min  |  File: {filename}")
 
+        results = None
         try:
             if config.get("simulation"):
                 self._log("Simulation: generating Seebeck time series "
@@ -453,6 +540,8 @@ class _MeasurementWorker(QObject):
             return None
         finally:
             self._set_instruments("idle")
+            if not self._simulation and not self.aborted and not results:
+                self._probe_meter_and_supply()
 
     # ── sleep monkey-patch helpers ──────────────────────────────────────
 
@@ -693,11 +782,24 @@ class _MeasurementWorker(QObject):
             simulation         : bool   (optional) — no instruments; realistic data
         """
         self._simulation = bool(config.get("simulation", False))
-        # Dispatch to cycle mode if requested
-        if config.get("cycle_mode", False):
+        cycle = bool(config.get("cycle_mode", False))
+        if not self._simulation and not self.aborted:
+            self.status_message.emit("Checking instrument connections …")
+            unavailable = self._check_required_instruments(cycle)
+        else:
+            unavailable = []
+        if self.aborted:
+            self.measurement_finished.emit(False, "Start cancelled", {"start_cancelled": True})
+            return
+        if unavailable:
+            message = "Not able to connect to " + ", ".join(unavailable)
+            self.measurement_finished.emit(False, message, {"connection_failed": True})
+            return
+
+        self.measurement_started.emit(config)
+        if cycle:
             return self._run_cycle(config)
 
-        self.reset_abort()
         do_sigma   = config["measure_sigma"]
         do_seebeck = config["measure_seebeck"]
 
@@ -714,6 +816,7 @@ class _MeasurementWorker(QObject):
         _data_path = ""
 
         try:
+            self._check_abort("before reading temperature")
             # ── Read current temperature ──────────────────────────────────
             if self._simulation:
                 self._log("SIMULATION MODE — furnace, power supply, and "
@@ -724,7 +827,7 @@ class _MeasurementWorker(QObject):
             else:
                 self._log("Reading current temperature …")
                 self.status_message.emit("Reading temperature …")
-                sources = [("DAQ thermocouple", read_current_temperature)]
+                sources = [("DAQ thermocouple", self._read_daq_temperature)]
                 furnace = self._connected_furnace()
                 if furnace is not None:
                     sources.append(("Eurotherm", furnace.read_temperature))
@@ -822,7 +925,6 @@ class _MeasurementWorker(QObject):
             self._cool_down_after_single_abort(_real_sleep)
             self.status_message.emit("Measurement aborted")
             self._finalize_loggers(global_logger, temp_logger, "User aborted")
-            self._set_instruments("idle")
             self.phase_changed.emit("idle")
             self.measurement_finished.emit(False, "Aborted by user", {
                 "temperature": _current_temp,
@@ -835,7 +937,6 @@ class _MeasurementWorker(QObject):
             self._log(f"FATAL: {exc}")
             self.status_message.emit(f"Error: {exc}")
             self._finalize_loggers(global_logger, temp_logger, str(exc))
-            self._set_instruments("idle")
             self.phase_changed.emit("idle")
             self.measurement_finished.emit(False, str(exc), {
                 "temperature": _current_temp,
@@ -849,36 +950,16 @@ class _MeasurementWorker(QObject):
 
     # ── cycle measurement mode ───────────────────────────────────────────
 
-    def _acquire_furnace(self, ramp_rate: float):
-        """Return the shared furnace controller, ready for the cycle, or None.
-
-        The cycle never opens its own serial connection: the GUI's
-        ``EurothermService`` already holds the COM port (Windows allows one
-        handle per port), so a second open fails with "Access is denied".
-        We borrow that service's controller instead — its transactions are
-        lock-serialised against the live-display polling.  If the furnace
-        isn't connected yet (e.g. it was off at start-up) the service is
-        asked to connect first.
-        """
-        if self._furnace is None:
-            self._log("⚠ No Eurotherm service available — proceeding without temp control")
-            return None
+    def _configure_furnace(self, controller, ramp_rate: float):
+        """Prepare the shared Eurotherm controller for a temperature cycle."""
         try:
-            if not self._furnace.connect_blocking():
-                self._log("⚠ Could not connect to Eurotherm — proceeding without temp control")
-                return None
-            controller = self._furnace.controller
-            try:
-                controller.set_auto_mode()
-            except Exception as exc:
-                # Non-fatal: the furnace is normally already in Auto mode.
-                self._log(f"⚠ Could not set Eurotherm to Auto mode: {exc}")
-            controller.set_ramp_rate(ramp_rate)
-            self._log("Eurotherm connected ✓ (shared with live display)")
-            return controller
+            controller.set_auto_mode()
+        except MeasurementAborted:
+            raise
         except Exception as exc:
-            self._log(f"⚠ Eurotherm connection error: {exc} — proceeding without")
-            return None
+            self._log(f"⚠ Could not set Eurotherm to Auto mode: {exc}")
+        if controller.set_ramp_rate(ramp_rate) is False:
+            raise RuntimeError("Eurotherm did not accept the ramp rate")
 
     def _run_cycle(self, config: dict):
         """Run measurements across multiple temperatures.
@@ -893,7 +974,6 @@ class _MeasurementWorker(QObject):
           4. Create folder named after actual temperature
           5. Run σ and/or Seebeck measurements
         """
-        self.reset_abort()
         _real_sleep = self._install_abortable_sleep()
 
         temperatures  = config.get("temperatures", [])
@@ -910,6 +990,7 @@ class _MeasurementWorker(QObject):
         eurotherm = None
 
         try:
+            self._check_abort("before cycle setup")
             # ── Create sweep-level folder structure ───────────────────────
             sample_folder, global_logger = create_temp_sweep_structure(
                 sample_name, config.get("base_dir")
@@ -923,13 +1004,18 @@ class _MeasurementWorker(QObject):
                       f"{stability_sec/60:g} min per point (start point: 30 s)")
             global_logger.info(f"Cycle: {temperatures}, rate={ramp_rate}, wait={stability_sec}s")
 
-            # ── Borrow the shared Eurotherm connection ────────────────────
             if self._simulation:
                 self._log("SIMULATION MODE — furnace, power supply, and "
                           "multimeter will not be contacted")
-                eurotherm = None
             else:
-                eurotherm = self._acquire_furnace(ramp_rate)
+                eurotherm = self._furnace.controller
+                try:
+                    self._configure_furnace(eurotherm, ramp_rate)
+                except MeasurementAborted:
+                    raise
+                except Exception:
+                    self.instrument_status.emit(_INST_FURNACE, "disconnected")
+                    raise
 
             # ── Loop over temperature points ─────────────────────────────
             skipped_targets: list[float] = []   # temperature unreadable
@@ -972,10 +1058,15 @@ class _MeasurementWorker(QObject):
                     # 1. Set setpoint
                     if eurotherm is not None:
                         try:
-                            eurotherm.set_ramp_rate(ramp_rate)
-                            eurotherm.set_temperature(target_temp)
+                            rate_ok = eurotherm.set_ramp_rate(ramp_rate)
+                            target_ok = eurotherm.set_temperature(target_temp)
+                            if rate_ok is False or target_ok is False:
+                                raise RuntimeError("Eurotherm did not acknowledge the command")
                             self._log(f"Setpoint → {target_temp:.1f} °C  (ramp {ramp_rate} °C/min)")
+                        except MeasurementAborted:
+                            raise
                         except Exception as exc:
+                            self.instrument_status.emit(_INST_FURNACE, "disconnected")
                             self._log(f"⚠ Failed to set temperature: {exc}")
 
                     # 2. Wait the expected ramp time plus a hold — 30 s at the
@@ -1004,7 +1095,7 @@ class _MeasurementWorker(QObject):
                     sources = []
                     if eurotherm is not None:
                         sources.append(("Eurotherm", eurotherm.read_temperature))
-                    sources.append(("DAQ thermocouple", read_current_temperature))
+                    sources.append(("DAQ thermocouple", self._read_daq_temperature))
                     actual_temp, source = None, None
                     for attempt in range(1, _TEMP_READ_ATTEMPTS + 1):
                         actual_temp, source = self._read_actual_temperature(sources)
@@ -1144,7 +1235,6 @@ class _MeasurementWorker(QObject):
             self.status_message.emit("Cycle aborted")
             if global_logger:
                 finalize_logging(global_logger, success=False, error_msg="User aborted")
-            self._set_instruments("idle")
             self.phase_changed.emit("idle")
             self.measurement_finished.emit(False, "Cycle aborted by user", {
                 "data_path": _data_path,
@@ -1158,7 +1248,6 @@ class _MeasurementWorker(QObject):
             self.status_message.emit(f"Error: {exc}")
             if global_logger:
                 finalize_logging(global_logger, success=False, error_msg=str(exc))
-            self._set_instruments("idle")
             self.phase_changed.emit("idle")
             self.measurement_finished.emit(False, str(exc), {
                 "data_path": _data_path,
@@ -1352,6 +1441,7 @@ class MeasurementService(QObject):
     seebeck_fit_ready    = Signal(dict)
     phase_changed        = Signal(str)
     measurement_finished = Signal(bool, str, dict)
+    measurement_started = Signal(dict)
     stopped = Signal()
     
     # Cycle mode hooks
@@ -1360,18 +1450,19 @@ class MeasurementService(QObject):
 
     # Private signal to invoke the worker's ``run`` slot across threads.
     _request_run = Signal(dict)
+    _request_idle_check = Signal()
 
     def __init__(self, parent: QObject = None, furnace=None):
         """
         Args:
-            furnace: The app's ``EurothermService``.  Temperature cycles use
-                its (single, shared) furnace connection.  Without it, cycles
-                run with no temperature control.
+            furnace: The app's shared ``EurothermService``, required for real
+                temperature cycles.
         """
         super().__init__(parent)
         self._thread = QThread()
         self._worker = _MeasurementWorker(furnace)
         self._worker.moveToThread(self._thread)
+        self._idle_check_pending = False
 
         # Forward worker signals → own signals.
         self._worker.log_message.connect(self.log_message)
@@ -1384,20 +1475,37 @@ class MeasurementService(QObject):
         self._worker.seebeck_fit_ready.connect(self.seebeck_fit_ready)
         self._worker.phase_changed.connect(self.phase_changed)
         self._worker.measurement_finished.connect(self.measurement_finished)
+        self._worker.measurement_started.connect(self.measurement_started)
+        self._worker.idle_check_finished.connect(self._on_idle_check_finished)
         self._worker.cycle_point_starting.connect(self.cycle_point_starting)
         self._worker.cycle_point_completed.connect(self.cycle_point_completed)
         self._thread.finished.connect(self._on_thread_stopped)
 
         # Wire the run request.
         self._request_run.connect(self._worker.run)
+        self._request_idle_check.connect(self._worker.check_idle_instruments)
 
     # ── public API ───────────────────────────────────────────────────────
 
     def start(self, config: dict):
         """Begin a measurement run with *config*.  Non-blocking."""
+        self._worker.reset_abort()
         if not self._thread.isRunning():
             self._thread.start()
         self._request_run.emit(config)
+
+    def check_idle_instruments(self):
+        """Refresh availability without queuing multiple idle checks."""
+        if self._idle_check_pending:
+            return
+        self._idle_check_pending = True
+        if not self._thread.isRunning():
+            self._thread.start()
+        self._request_idle_check.emit()
+
+    @Slot()
+    def _on_idle_check_finished(self):
+        self._idle_check_pending = False
 
     def request_abort(self):
         """Ask the running measurement to stop as soon as possible."""
@@ -1407,6 +1515,7 @@ class MeasurementService(QObject):
         """Shut down the worker thread (call on application exit)."""
         self._worker.request_abort()
         if self._thread.isRunning():
+            self._thread.requestInterruption()
             self._thread.quit()
             self._thread.wait(5000)
 
@@ -1414,6 +1523,7 @@ class MeasurementService(QObject):
         """Request shutdown without blocking the GUI thread."""
         self._worker.request_abort()
         if self._thread.isRunning():
+            self._thread.requestInterruption()
             self._thread.quit()
         else:
             self.stopped.emit()

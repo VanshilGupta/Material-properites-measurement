@@ -52,6 +52,7 @@ if _project_root not in sys.path:
 
 from eurotherm_control import EurothermController          # noqa: E402
 from constants import (                                    # noqa: E402
+    is_valid_temperature,
     EUROTHERM_COM_PORT,
     EUROTHERM_DEVICE_ADDRESS,
     EUROTHERM_BAUD_RATE,
@@ -107,11 +108,10 @@ class _EurothermWorker(QObject):
             )
             self.connection_changed.emit(ok)
             if ok:
-                # Emit one immediate reading so the UI updates right away.
-                temp = self._controller.read_temperature()
-                if temp is not None:
-                    self.temperature_read.emit(temp)
-                self._start_polling()
+                # The read updates availability and schedules the next poll.
+                if not self._polling:
+                    self._polling = True
+                    self.read_temperature()
         except Exception as exc:
             self.error_occurred.emit(str(exc))
             self.connection_changed.emit(False)
@@ -219,15 +219,17 @@ class _EurothermWorker(QObject):
         """Read current furnace temperature, emit it, then reschedule."""
         try:
             if not self._controller.is_connected():
+                self.temperature_read_failed.emit()
                 return
             temp = self._controller.read_temperature()
-            if temp is not None:
-                self.temperature_read.emit(temp)
+            if is_valid_temperature(temp):
+                self.temperature_read.emit(float(temp))
             else:
                 # Controller responded but returned no usable value
                 # (bad CRC, short frame, timeout, etc.).
                 self.temperature_read_failed.emit()
         except Exception as exc:
+            self.temperature_read_failed.emit()
             self.error_occurred.emit(str(exc))
         finally:
             # Reschedule only after this read is fully done — prevents overlap.
@@ -235,13 +237,6 @@ class _EurothermWorker(QObject):
                 QTimer.singleShot(POLL_INTERVAL_MS, self.read_temperature)
 
     # -- internal helpers --------------------------------------------------
-
-    def _start_polling(self):
-        """Begin the single-shot polling chain."""
-        if self._polling:
-            return  # already running
-        self._polling = True
-        QTimer.singleShot(POLL_INTERVAL_MS, self.read_temperature)
 
     def _stop_polling(self):
         """Signal the polling chain to stop after the current read."""
