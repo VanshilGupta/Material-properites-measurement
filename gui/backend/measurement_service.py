@@ -70,7 +70,7 @@ _INST_PS  = "Power Supply"
 _INST_DAQ = "Multimeter"
 _INST_FURNACE = "Eurotherm"
 _PROBE_TIMEOUT_MS = 2000
-_SAMPLE_POLL_INTERVAL_S = 10.0
+_SAMPLE_POLL_INTERVAL_S = 30.0
 
 # Furnace set-point applied whenever a temperature cycle ends (°C).
 _COOL_DOWN_TEMP_C = 25.0
@@ -156,6 +156,8 @@ class _MeasurementWorker(QObject):
         self._furnace = furnace
         # Set for the duration of a run started with config["simulation"].
         self._simulation = False
+        self._last_sample_poll = float("-inf")
+        self._last_display_temperature = None
 
     # ── public control ───────────────────────────────────────────────────
 
@@ -272,6 +274,8 @@ class _MeasurementWorker(QObject):
             if _INST_DAQ not in unavailable:
                 self._poll_sample_temperature()
             else:
+                self._last_sample_poll = float("-inf")
+                self._last_display_temperature = None
                 self.sample_temperature_read.emit(None)
         finally:
             self.idle_check_finished.emit()
@@ -280,13 +284,20 @@ class _MeasurementWorker(QObject):
         """Refresh the display only when no measurement is using the DAQ."""
         if QThread.currentThread().isInterruptionRequested():
             return
+        now = time.monotonic()
+        if now - self._last_sample_poll < _SAMPLE_POLL_INTERVAL_S:
+            return
+        self._last_sample_poll = now
         try:
-            temperature = read_sigma_sample_temperature(timeout_ms=_PROBE_TIMEOUT_MS)
+            temperature = read_sigma_sample_temperature(
+                timeout_ms=_PROBE_TIMEOUT_MS, display_only=True,
+            )
         except Exception:
             temperature = None
-        self.sample_temperature_read.emit(
+        self._last_display_temperature = (
             float(temperature) if is_valid_temperature(temperature) else None
         )
+        self.sample_temperature_read.emit(self._last_display_temperature)
 
     def _check_required_instruments(self, cycle: bool) -> list[str]:
         unavailable = self._probe_meter_and_supply(for_run=True)
@@ -815,6 +826,9 @@ class _MeasurementWorker(QObject):
             return
 
         self.measurement_started.emit(config)
+        if (not self._simulation
+                and time.monotonic() - self._last_sample_poll < _SAMPLE_POLL_INTERVAL_S):
+            self.sample_temperature_read.emit(self._last_display_temperature)
         if cycle:
             return self._run_cycle(config)
 
@@ -1422,7 +1436,8 @@ class _MeasurementWorker(QObject):
         if log_label and seconds > 0:
             announce(f"{log_label}: waiting {_fmt_minutes(seconds)} …")
         deadline = time.monotonic() + seconds
-        next_sample_read = time.monotonic()
+        next_sample_read = max(time.monotonic(),
+                               self._last_sample_poll + _SAMPLE_POLL_INTERVAL_S)
         next_status = time.monotonic()
         while time.monotonic() < deadline:
             self._check_abort("stability wait")
@@ -1437,7 +1452,7 @@ class _MeasurementWorker(QObject):
             if now >= next_sample_read:
                 self._poll_sample_temperature()
                 self._check_abort("sample temperature display")
-                next_sample_read = time.monotonic() + _SAMPLE_POLL_INTERVAL_S
+                next_sample_read = self._last_sample_poll + _SAMPLE_POLL_INTERVAL_S
             chunk = min(deadline, next_sample_read, next_status) - time.monotonic()
             if chunk > 0:
                 self._interruptible_sleep(chunk, "stability wait")

@@ -206,16 +206,41 @@ def get_sample_temperature():
     Each channel is a DC voltage with its cold-junction voltage added, the
     same conversion Seebeck uses.
     """
+    return _read_sample_temperature(display_only=False)
+
+
+@app.get("/display_sample_temperature", dependencies=[Depends(verify_token)])
+def get_display_sample_temperature():
+    """Read only the two thermocouple channels for the display."""
+    return _read_sample_temperature(display_only=True)
+
+
+def _read_sample_temperature(*, display_only: bool):
+    # Match the local display polling timeout; the experimental read keeps
+    # the instrument's configured timeout.
+    timeout = 2000 if display_only else DAQ_TIMEOUT
     try:
         if state.daq and state.daq._is_connected:
-            temp = read_sigma_sample_temperature_from(state.daq)
+            instrument = state.daq.instrument
+            if display_only:
+                previous_timeout = instrument.timeout
+                try:
+                    instrument.timeout = timeout
+                    temp = read_sigma_sample_temperature_from(state.daq, display_only=True)
+                finally:
+                    instrument.timeout = previous_timeout
+            else:
+                temp = read_sigma_sample_temperature_from(state.daq)
         else:
             import pyvisa
             rm = pyvisa.ResourceManager()
-            inst = rm.open_resource(DAQ_RESOURCE)
-            inst.timeout = DAQ_TIMEOUT
+            if display_only:
+                inst = rm.open_resource(DAQ_RESOURCE, open_timeout=timeout)
+            else:
+                inst = rm.open_resource(DAQ_RESOURCE)
+            inst.timeout = timeout
             try:
-                temp = read_sigma_sample_temperature_from(inst)
+                temp = read_sigma_sample_temperature_from(inst, display_only=display_only)
             finally:
                 inst.close()
         if temp is None:
