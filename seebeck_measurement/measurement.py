@@ -227,7 +227,12 @@ class SeebeckMeasurement:
         
         # Phase 1: Turn on first heater (0-60s)
         if self.phase == 1:
-            if len(self.T1) > 0 and len(self.T2) > 0:
+            if elapsed_time >= HEATER_ON_DURATION:
+                self.phase = 2
+                self.ps.turn_off_all_channels()
+            # Remember which heater was selected for the entire first heating
+            # phase, including the wait before activating the opposite heater.
+            elif not (self.GH1_active or self.GH2_active) and self.T1 and self.T2:
                 if self.T1[0] > self.T2[0]:
                     print('Phase 1: Turning Heater 1 on')
                     self.ps.enable_heater(1)
@@ -236,10 +241,6 @@ class SeebeckMeasurement:
                     print('Phase 1: Turning Heater 2 on')
                     self.ps.enable_heater(2)
                     self.GH2_active = True
-            
-            if elapsed_time > HEATER_ON_DURATION:
-                self.phase = 2
-                self.ps.turn_off_all_channels()
         
         # Phase 2: Wait period (half_time - 60s)
         elif self.phase == 2:
@@ -248,7 +249,10 @@ class SeebeckMeasurement:
         
         # Phase 3: Turn on second heater (half_time)
         elif self.phase == 3:
-            if self.GH1_active:
+            if elapsed_time >= half_time + HEATER_ON_DURATION:
+                self.phase = 4
+                self.ps.turn_off_all_channels()
+            elif self.GH1_active:
                 print('Phase 3: Turning Heater 2 on')
                 self.ps.enable_heater(2)
                 self.GH1_active = False
@@ -256,10 +260,6 @@ class SeebeckMeasurement:
                 print('Phase 3: Turning Heater 1 on')
                 self.ps.enable_heater(1)
                 self.GH2_active = False
-            
-            if elapsed_time > half_time + HEATER_ON_DURATION:
-                self.phase = 4
-                self.ps.turn_off_all_channels()
     
     def run_measurement(
         self,
