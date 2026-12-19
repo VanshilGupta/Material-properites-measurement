@@ -48,6 +48,7 @@ from output_manager import (                                # noqa: E402
 from measure_sigma import (                                 # noqa: E402
     TEMPERATURE_FAILED_TEXT, MeasurementAborted,
     _make_resource_manager,
+    mean_valid_sigma,
     measure_sigma_with_sample_temperature, record_sample_temperature,
     save_iteration_data_to_csv,
 )
@@ -70,6 +71,7 @@ _INST_PS  = "Power Supply"
 _INST_DAQ = "Multimeter"
 _INST_FURNACE = "Eurotherm"
 _PROBE_TIMEOUT_MS = 2000
+_SAMPLE_POLL_INTERVAL_S = 10.0
 
 # Furnace set-point applied whenever a temperature cycle ends (°C).
 _COOL_DOWN_TEMP_C = 25.0
@@ -136,6 +138,7 @@ class _MeasurementWorker(QObject):
     seebeck_completed    = Signal(dict)
     seebeck_data_point   = Signal(dict)       # real-time T1, T2, V1, V2, time
     sigma_data_point     = Signal(dict)       # real-time per-iteration sigma data
+    sample_temperature_read = Signal(object)  # float or None if unavailable
     seebeck_fit_ready    = Signal(dict)       # V1, V2 arrays + fit params
     phase_changed        = Signal(str)        # "sigma" | "seebeck" | "idle"
     
@@ -266,9 +269,25 @@ class _MeasurementWorker(QObject):
     @Slot()
     def check_idle_instruments(self):
         try:
-            self._probe_meter_and_supply()
+            unavailable = self._probe_meter_and_supply()
+            if _INST_DAQ not in unavailable:
+                self._poll_sample_temperature()
+            else:
+                self.sample_temperature_read.emit(None)
         finally:
             self.idle_check_finished.emit()
+
+    def _poll_sample_temperature(self):
+        """Refresh the display only when no measurement is using the DAQ."""
+        if QThread.currentThread().isInterruptionRequested():
+            return
+        try:
+            temperature = read_sigma_sample_temperature(timeout_ms=_PROBE_TIMEOUT_MS)
+        except Exception:
+            temperature = None
+        self.sample_temperature_read.emit(
+            float(temperature) if is_valid_temperature(temperature) else None
+        )
 
     def _check_required_instruments(self, cycle: bool) -> list[str]:
         unavailable = self._probe_meter_and_supply(for_run=True)
@@ -652,7 +671,7 @@ class _MeasurementWorker(QObject):
 
     def _save_sigma_iteration_plot(self, sigma_folder: Path,
                                     filename: str, results: dict):
-        """Save a clean matplotlib plot of σ per iteration with median line."""
+        """Save the uncorrected conductivity readings and their mean."""
         try:
             import matplotlib
             matplotlib.use("Agg")
@@ -664,25 +683,24 @@ class _MeasurementWorker(QObject):
                 return
             sigma_raw = np.asarray(sigma_raw)
             iterations = np.arange(1, len(sigma_raw) + 1)
-            valid_mask = sigma_raw > 0
-            median_sigma = float(np.median(sigma_raw[valid_mask])) if valid_mask.any() else 0.0
+            valid_mask = np.isfinite(sigma_raw) & (sigma_raw > 0)
+            mean_sigma = mean_valid_sigma(sigma_raw)
 
             fig, ax = plt.subplots(figsize=(12, 7))
-            ax.scatter(iterations, sigma_raw, s=100, c="#5B9BD5", zorder=5,
-                       edgecolors="white", linewidths=1.2, label="σ per iteration")
+            ax.scatter(iterations[valid_mask], sigma_raw[valid_mask], s=100,
+                       c="#5B9BD5", zorder=5, edgecolors="white",
+                       linewidths=1.2, label="Uncorrected individual σ")
 
             # Annotate each point with its value
-            for i, s in zip(iterations, sigma_raw):
-                if s > 0:
-                    ax.annotate(f"{s:.2e}", (i, s), textcoords="offset points",
-                                xytext=(8, 10), fontsize=9, color="#5B9BD5",
-                                fontweight="bold")
+            for i, s in zip(iterations[valid_mask], sigma_raw[valid_mask]):
+                ax.annotate(f"{s:.2e}", (i, s), textcoords="offset points",
+                            xytext=(8, 10), fontsize=9, color="#5B9BD5",
+                            fontweight="bold")
 
-            # Median reference line
-            if median_sigma > 0:
-                ax.axhline(median_sigma, color="#F0A500", linestyle="--",
+            if mean_sigma is not None:
+                ax.axhline(mean_sigma, color="#F0A500", linestyle="--",
                            linewidth=1.5,
-                           label=f"Median σ = {median_sigma:.4e} S/cm")
+                           label=f"Mean σ = {mean_sigma:.4e} S/cm")
 
             ax.set_xlabel("Iteration", fontsize=12, fontweight="bold")
             ax.set_ylabel("σ (S/cm)", fontsize=12, fontweight="bold")
@@ -824,6 +842,7 @@ class _MeasurementWorker(QObject):
                           "multimeter will not be contacted")
                 self.status_message.emit("Simulation — reading temperature …")
                 _current_temp = round(simulate_temperature_reading(), 1)
+                self.sample_temperature_read.emit(_current_temp)
                 self._log(f"Current temperature: {_current_temp:.1f} °C  (simulated)")
             else:
                 self._log("Reading current temperature …")
@@ -847,6 +866,9 @@ class _MeasurementWorker(QObject):
                 self._log("⚠ Temperature ≤ 0 — using 'experiment_data' as folder name")
 
             self._check_abort("temperature read")
+            if not self._simulation:
+                self._poll_sample_temperature()
+                self._check_abort("sample temperature display")
 
             # ── Create folder structure ───────────────────────────────────
             (global_logger, temp_folder, temp_logger,
@@ -1054,6 +1076,7 @@ class _MeasurementWorker(QObject):
                         prev, target_temp, ramp_rate,
                     )
                     actual_temp = round(float(actual_temp), 1)
+                    self.sample_temperature_read.emit(actual_temp)
                     source = "simulation"
                 else:
                     # 1. Set setpoint
@@ -1399,15 +1422,26 @@ class _MeasurementWorker(QObject):
 
         if log_label and seconds > 0:
             announce(f"{log_label}: waiting {_fmt_minutes(seconds)} …")
-        remaining = seconds
-        while remaining > 0:
-            self.status_message.emit(
-                f"{status_prefix} — {remaining/60:.1f} min left")
-            chunk = min(remaining, 60.0)
-            self._interruptible_sleep(chunk, "stability wait")
-            remaining -= chunk
-            if log_label and remaining > 0:
-                announce(f"  ⏳ {log_label}: {_fmt_minutes(remaining)} remaining")
+        deadline = time.monotonic() + seconds
+        next_sample_read = time.monotonic()
+        next_status = time.monotonic()
+        while time.monotonic() < deadline:
+            self._check_abort("stability wait")
+            now = time.monotonic()
+            remaining = deadline - now
+            if now >= next_status:
+                next_status = now + 60.0
+                self.status_message.emit(
+                    f"{status_prefix} — {remaining/60:.1f} min left")
+                if log_label and remaining < seconds - 1:
+                    announce(f"  ⏳ {log_label}: {_fmt_minutes(remaining)} remaining")
+            if now >= next_sample_read:
+                self._poll_sample_temperature()
+                self._check_abort("sample temperature display")
+                next_sample_read = time.monotonic() + _SAMPLE_POLL_INTERVAL_S
+            chunk = min(deadline, next_sample_read, next_status) - time.monotonic()
+            if chunk > 0:
+                self._interruptible_sleep(chunk, "stability wait")
 
     def _finalize_loggers(self, global_logger, temp_logger, error_msg: str):
         """Close file loggers on failure / abort."""
@@ -1439,6 +1473,7 @@ class MeasurementService(QObject):
     seebeck_completed    = Signal(dict)
     seebeck_data_point   = Signal(dict)
     sigma_data_point     = Signal(dict)
+    sample_temperature_read = Signal(object)
     seebeck_fit_ready    = Signal(dict)
     phase_changed        = Signal(str)
     measurement_finished = Signal(bool, str, dict)
@@ -1473,6 +1508,7 @@ class MeasurementService(QObject):
         self._worker.seebeck_completed.connect(self.seebeck_completed)
         self._worker.seebeck_data_point.connect(self.seebeck_data_point)
         self._worker.sigma_data_point.connect(self.sigma_data_point)
+        self._worker.sample_temperature_read.connect(self.sample_temperature_read)
         self._worker.seebeck_fit_ready.connect(self.seebeck_fit_ready)
         self._worker.phase_changed.connect(self.phase_changed)
         self._worker.measurement_finished.connect(self.measurement_finished)

@@ -373,7 +373,7 @@ def read_sigma_sample_temperature_from(daq) -> Optional[float]:
     return sigma_temperature_from_voltages(v101, v111, ref101, ref111)
 
 
-def read_sigma_sample_temperature() -> Optional[float]:
+def read_sigma_sample_temperature(*, timeout_ms: Optional[int] = None) -> Optional[float]:
     """Sample temperature for σ: mean of thermocouple channels 101 and 111.
 
     Each channel is read as a voltage and converted the way Seebeck converts
@@ -381,6 +381,9 @@ def read_sigma_sample_temperature() -> Optional[float]:
     both channels on one DAQ session. Remote mode asks
     ``instrument_server.py`` for ``/sample_temperature``. Returns None when
     neither channel has a voltage and a cold junction.
+
+    ``timeout_ms`` optionally limits local VISA operations for display
+    polling. Remote reads retain their normal HTTP timeout.
     """
     if REMOTE_MODE:
         try:
@@ -400,7 +403,12 @@ def read_sigma_sample_temperature() -> Optional[float]:
     try:
         import pyvisa
         rm = pyvisa.ResourceManager()
-        daq = rm.open_resource(DAQ_RESOURCE)
+        if timeout_ms is None:
+            daq = rm.open_resource(DAQ_RESOURCE)
+        else:
+            daq = rm.open_resource(
+                DAQ_RESOURCE, open_timeout=timeout_ms, timeout=timeout_ms,
+            )
         try:
             return read_sigma_sample_temperature_from(daq)
         finally:

@@ -28,6 +28,7 @@ Collapse behaviour
 """
 
 import pathlib
+import math
 import pyqtgraph as pg
 from PySide6.QtCore import Qt, QEvent
 from PySide6.QtWidgets import (
@@ -38,8 +39,9 @@ from PySide6.QtWidgets import (
     QFileDialog, QButtonGroup,
 )
 from PySide6.QtGui import QPixmap
-from PySide6.QtCore import QSettings, QTimer
-from constants import MAX_FURNACE_TEMP_C
+from PySide6.QtCore import QDir, QSettings, QTimer
+from constants import MAX_FURNACE_TEMP_C, is_valid_temperature
+from measure_sigma import mean_valid_sigma
 
 from gui.styles import (
     STYLESHEET, TEXT_SECONDARY, SUCCESS,
@@ -582,13 +584,19 @@ class MainWindow(QMainWindow):
         # Output folder button
         self._folder_btn = QPushButton("\U0001F4C1")
         self._folder_btn.setObjectName("IconButton")
-        self._folder_btn.setToolTip(
-            self._output_dir or "No output folder selected (using default)"
-        )
         self._folder_btn.setCursor(Qt.PointingHandCursor)
         self._folder_btn.setFixedSize(34, 28)
         self._folder_btn.clicked.connect(self._on_select_output_folder)
         hl.addWidget(self._folder_btn)
+        self._folder_path_lbl = QLabel()
+        self._folder_path_lbl.setTextFormat(Qt.PlainText)
+        self._folder_path_lbl.setStyleSheet(
+            f"color: {TEXT_SECONDARY}; font-size: 12px; background: transparent;"
+        )
+        self._folder_path_lbl.setMaximumWidth(320)
+        self._folder_path_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        hl.addWidget(self._folder_path_lbl)
+        self._update_output_folder_label()
 
         # Exit button
         exit_btn = QPushButton("Exit")
@@ -683,25 +691,31 @@ class MainWindow(QMainWindow):
         status_vl.setContentsMargins(12, 10, 12, 12)
         status_vl.setSpacing(8)
 
-        temp_header = QLabel("CURRENT TEMPERATURE")
-        temp_header.setAlignment(Qt.AlignCenter)
-        temp_header.setStyleSheet(
-            f"font-size: 10px; font-weight: bold; letter-spacing: 1px; "
-            f"color: {TEXT_SECONDARY}; background: transparent;"
-        )
-        status_vl.addWidget(temp_header)
-
+        temp_row = QHBoxLayout()
+        temp_row.setSpacing(8)
         self.current_temp_lbl = QLabel("\u2014  \u00b0C")
-        self.current_temp_lbl.setAlignment(Qt.AlignCenter)
-        self.current_temp_lbl.setObjectName("CurrentTempValue")
-        # Cap width so the value readout doesn't sprawl across a wide panel.
-        self.current_temp_lbl.setMaximumWidth(220)
-        # Centre it horizontally regardless of panel width.
-        temp_val_row = QHBoxLayout()
-        temp_val_row.addStretch()
-        temp_val_row.addWidget(self.current_temp_lbl)
-        temp_val_row.addStretch()
-        status_vl.addLayout(temp_val_row)
+        self.sample_temp_lbl = QLabel("\u2014  \u00b0C")
+        for heading, value_lbl in (
+            ("FURNACE TEMP.", self.current_temp_lbl),
+            ("SAMPLE TEMP.", self.sample_temp_lbl),
+        ):
+            column = QVBoxLayout()
+            column.setSpacing(0)
+            header = QLabel(heading)
+            header.setAlignment(Qt.AlignCenter)
+            header.setStyleSheet(
+                f"font-size: 10px; font-weight: bold; "
+                f"color: {TEXT_SECONDARY}; background: transparent;"
+            )
+            value_lbl.setAlignment(Qt.AlignCenter)
+            value_lbl.setObjectName("CurrentTempValue")
+            value_lbl.setStyleSheet("font-size: 18px;")
+            column.addWidget(header)
+            column.addWidget(value_lbl)
+            temp_row.addLayout(column, stretch=1)
+        self.current_temp_lbl.setToolTip("Current Eurotherm furnace temperature")
+        self.sample_temp_lbl.setToolTip("Latest sample temperature from the DAQ thermocouples")
+        status_vl.addLayout(temp_row)
 
         # Ramp indicator row
         self._ramp_indicator = QLabel("")
@@ -794,13 +808,18 @@ class MainWindow(QMainWindow):
             title="Conductivity  (\u03c3 per Iteration)",
             x_label="Iteration", y_label="\u03c3",
             x_unit="", y_unit="S/cm",
-            curves=[("\u03c3", "#5B9BD5")],
+            curves=[("Uncorrected individual \u03c3", "#5B9BD5"),
+                    ("Mean \u03c3", "#F0A500")],
         )
         # make iterations plot as dots only
-        c1 = self.graph_sigma_iter._named_curves["\u03c3"]
+        c1 = self.graph_sigma_iter._named_curves["Uncorrected individual \u03c3"]
         c1.setSymbol("o")
+        c1.setSymbolSize(6)
         c1.setSymbolBrush("#5B9BD5")
         c1.setPen(None)
+        mean_curve = self.graph_sigma_iter._named_curves["Mean \u03c3"]
+        mean_curve.setSymbol(None)
+        mean_curve.setPen(pg.mkPen("#F0A500", width=2, style=Qt.DashLine))
 
         self.graph_sigma_vs_temp = GraphPanel(
             title="Conductivity vs Temperature",
@@ -1035,6 +1054,10 @@ class MainWindow(QMainWindow):
         self.measurement_svc.seebeck_data_point.connect(self._on_seebeck_data_point)
         self.measurement_svc.sigma_data_point.connect(self._on_sigma_data_point)
         self.measurement_svc.sigma_completed.connect(self._on_sigma_completed)
+        self.measurement_svc.sample_temperature_read.connect(self._update_sample_temp)
+        self.measurement_svc.seebeck_completed.connect(
+            lambda result: self._update_sample_temp(result.get("T_avg"))
+        )
         self.measurement_svc.seebeck_fit_ready.connect(self._on_seebeck_fit_ready)
         self.measurement_svc.phase_changed.connect(self._on_phase_changed)
         self.measurement_svc.stopped.connect(self._request_eurotherm_shutdown)
@@ -1109,6 +1132,12 @@ class MainWindow(QMainWindow):
                 self._ramp_target = None
                 self._refresh_furnace_status()
                 self._update_run_btn_state()
+
+    def _update_sample_temp(self, temp_c):
+        if is_valid_temperature(temp_c):
+            self.sample_temp_lbl.setText(f"{float(temp_c):.1f}  \u00b0C")
+        else:
+            self.sample_temp_lbl.setText("\u2014  \u00b0C")
 
     def _on_temp_read_failed(self):
         """Called when the controller responded but returned no usable value."""
@@ -1201,7 +1230,21 @@ class MainWindow(QMainWindow):
         if dir_path:
             self._output_dir = dir_path
             self._settings.setValue("output_dir", dir_path)
-            self._folder_btn.setToolTip(f"Output folder: {dir_path}")
+            self._update_output_folder_label()
+
+    def _update_output_folder_label(self):
+        if self._output_dir:
+            path = QDir.toNativeSeparators(self._output_dir)
+            tooltip = f"Output folder: {path}"
+            display = self._folder_path_lbl.fontMetrics().elidedText(
+                path, Qt.ElideMiddle, self._folder_path_lbl.maximumWidth()
+            )
+        else:
+            display = "Default output folder"
+            tooltip = "No output folder selected (using default)"
+        self._folder_path_lbl.setText(display)
+        self._folder_path_lbl.setToolTip(tooltip)
+        self._folder_btn.setToolTip(tooltip)
 
     # -- Run / Abort ---------------------------------------------------
 
@@ -1284,6 +1327,11 @@ class MainWindow(QMainWindow):
             return
         self._checking_instruments = False
         self._set_running(True)
+        self.sample_temp_lbl.setToolTip(
+            "Latest simulated sample temperature" if config["simulation"] else
+            "Latest sample temperature from the DAQ thermocouples"
+        )
+        self._update_sample_temp(None)
         self._cycle_using_furnace = config.get("cycle_mode", False) and not config["simulation"]
         self._refresh_furnace_status()
 
@@ -1560,6 +1608,10 @@ class MainWindow(QMainWindow):
         t_min = data["time"] / 60.0  # seconds → minutes
         T1 = data["T1"]
         T2 = data["T2"]
+        self._update_sample_temp(
+            (float(T1) + float(T2)) / 2
+            if is_valid_temperature(T1) and is_valid_temperature(T2) else None
+        )
         V1 = data["V1"] * 1e6  # V → µV
         V2 = data["V2"] * 1e6
 
@@ -1577,21 +1629,26 @@ class MainWindow(QMainWindow):
             self._clear_sigma_on_next_point = False
         iteration = data.get("iteration", 0)
         sigma = data.get("sigma", None)
-        if sigma is not None and sigma > 0:
-            self.graph_sigma_iter.append_to("\u03c3", iteration, sigma)
+        if sigma is not None and math.isfinite(sigma) and sigma > 0:
+            self.graph_sigma_iter.append_to("Uncorrected individual \u03c3", iteration, sigma)
 
             # Show measurement label next to pointer
             self.graph_sigma_iter.add_text(iteration, sigma, f"{sigma:.2e}", color="#5B9BD5")
 
     def _on_sigma_completed(self, results: dict):
-        """Draw the corrected-sigma median line after σ measurement finishes."""
-        corr_sigma = results.get("corr_sigma")
-        if corr_sigma is not None and corr_sigma > 0:
-            self.graph_sigma_iter.add_horizontal_line(
-                corr_sigma,
-                pen=pg.mkPen("#F0A500", width=1, style=Qt.DashLine),
-                label=f"σ = {corr_sigma:.4e} S/cm",
+        """Draw the arithmetic mean of the valid uncorrected iterations."""
+        # Use only the actual thermocouple reading, not a furnace fallback
+        # that may have been saved into the measurement result.
+        readings = results.get("temperature_readings") or []
+        self._update_sample_temp(readings[-1] if readings else None)
+        sigma_raw = results.get("sigma_raw")
+        mean_sigma = mean_valid_sigma(sigma_raw)
+        if mean_sigma is not None:
+            self.graph_sigma_iter.set_data_named(
+                "Mean \u03c3", [1, max(2, len(sigma_raw))], [mean_sigma, mean_sigma]
             )
+        else:
+            self.graph_sigma_iter.set_data_named("Mean \u03c3", [], [])
 
     def _on_seebeck_fit_ready(self, data: dict):
         """Add the V₁ vs V₂ fit graph to the seebeck splitter."""
@@ -1781,6 +1838,8 @@ class MainWindow(QMainWindow):
             self._refresh_furnace_status()
         else:
             self._refresh_instrument_dot(name, state)
+            if name == "Multimeter" and state == "disconnected":
+                self._update_sample_temp(None)
 
     def _refresh_furnace_status(self):
         state = self._instrument_states["Eurotherm"]
@@ -1792,6 +1851,9 @@ class MainWindow(QMainWindow):
         if (not self._shutdown_started and not self._checking_instruments
                 and not self._measurement_running
                 and not self.method_panel.get_settings()["simulation"]):
+            self.sample_temp_lbl.setToolTip(
+                "Latest sample temperature from the DAQ thermocouples"
+            )
             self.measurement_svc.check_idle_instruments()
 
     def _refresh_instrument_dot(self, name: str, state: str):

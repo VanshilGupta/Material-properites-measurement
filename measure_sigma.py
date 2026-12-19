@@ -79,6 +79,15 @@ def _make_resource_manager():
     return pyvisa.ResourceManager()
 
 
+def mean_valid_sigma(sigma_raw):
+    """Arithmetic mean of finite positive conductivity iterations for plotting."""
+    if sigma_raw is None:
+        return None
+    values = np.asarray(sigma_raw, dtype=float)
+    valid = values[np.isfinite(values) & (values > 0)]
+    return float(np.mean(valid)) if valid.size else None
+
+
 def measure_sigma(sample_t=None, sample_dia=None,sample_shape=None, verbose=True, logger=None,
                   progress_callback=None):
     """
