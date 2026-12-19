@@ -48,7 +48,6 @@ from output_manager import (                                # noqa: E402
 from measure_sigma import (                                 # noqa: E402
     TEMPERATURE_FAILED_TEXT, MeasurementAborted,
     _make_resource_manager,
-    mean_valid_sigma,
     measure_sigma_with_sample_temperature, record_sample_temperature,
     save_iteration_data_to_csv,
 )
@@ -671,7 +670,7 @@ class _MeasurementWorker(QObject):
 
     def _save_sigma_iteration_plot(self, sigma_folder: Path,
                                     filename: str, results: dict):
-        """Save the uncorrected conductivity readings and their mean."""
+        """Save the individual conductivity iterations and corrected median."""
         try:
             import matplotlib
             matplotlib.use("Agg")
@@ -684,7 +683,7 @@ class _MeasurementWorker(QObject):
             sigma_raw = np.asarray(sigma_raw)
             iterations = np.arange(1, len(sigma_raw) + 1)
             valid_mask = np.isfinite(sigma_raw) & (sigma_raw > 0)
-            mean_sigma = mean_valid_sigma(sigma_raw)
+            corrected_sigma = results.get("corr_sigma")
 
             fig, ax = plt.subplots(figsize=(12, 7))
             ax.scatter(iterations[valid_mask], sigma_raw[valid_mask], s=100,
@@ -697,10 +696,10 @@ class _MeasurementWorker(QObject):
                             xytext=(8, 10), fontsize=9, color="#5B9BD5",
                             fontweight="bold")
 
-            if mean_sigma is not None:
-                ax.axhline(mean_sigma, color="#F0A500", linestyle="--",
+            if corrected_sigma is not None and np.isfinite(corrected_sigma):
+                ax.axhline(corrected_sigma, color="#F0A500", linestyle="--",
                            linewidth=1.5,
-                           label=f"Mean σ = {mean_sigma:.4e} S/cm")
+                           label=f"Corrected σ (median) = {corrected_sigma:.4e} S/cm")
 
             ax.set_xlabel("Iteration", fontsize=12, fontweight="bold")
             ax.set_ylabel("σ (S/cm)", fontsize=12, fontweight="bold")

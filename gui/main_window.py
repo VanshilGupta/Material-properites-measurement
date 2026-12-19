@@ -41,7 +41,6 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QPixmap
 from PySide6.QtCore import QDir, QSettings, QTimer
 from constants import MAX_FURNACE_TEMP_C, is_valid_temperature
-from measure_sigma import mean_valid_sigma
 
 from gui.styles import (
     STYLESHEET, TEXT_SECONDARY, SUCCESS,
@@ -809,7 +808,7 @@ class MainWindow(QMainWindow):
             x_label="Iteration", y_label="\u03c3",
             x_unit="", y_unit="S/cm",
             curves=[("Uncorrected individual \u03c3", "#5B9BD5"),
-                    ("Mean \u03c3", "#F0A500")],
+                    ("Corrected \u03c3 (median)", "#F0A500")],
         )
         # make iterations plot as dots only
         c1 = self.graph_sigma_iter._named_curves["Uncorrected individual \u03c3"]
@@ -817,9 +816,9 @@ class MainWindow(QMainWindow):
         c1.setSymbolSize(6)
         c1.setSymbolBrush("#5B9BD5")
         c1.setPen(None)
-        mean_curve = self.graph_sigma_iter._named_curves["Mean \u03c3"]
-        mean_curve.setSymbol(None)
-        mean_curve.setPen(pg.mkPen("#F0A500", width=2, style=Qt.DashLine))
+        corrected_curve = self.graph_sigma_iter._named_curves["Corrected \u03c3 (median)"]
+        corrected_curve.setSymbol(None)
+        corrected_curve.setPen(pg.mkPen("#F0A500", width=2, style=Qt.DashLine))
 
         self.graph_sigma_vs_temp = GraphPanel(
             title="Conductivity vs Temperature",
@@ -1636,19 +1635,21 @@ class MainWindow(QMainWindow):
             self.graph_sigma_iter.add_text(iteration, sigma, f"{sigma:.2e}", color="#5B9BD5")
 
     def _on_sigma_completed(self, results: dict):
-        """Draw the arithmetic mean of the valid uncorrected iterations."""
+        """Draw the reported geometry-corrected median conductivity."""
         # Use only the actual thermocouple reading, not a furnace fallback
         # that may have been saved into the measurement result.
         readings = results.get("temperature_readings") or []
         self._update_sample_temp(readings[-1] if readings else None)
         sigma_raw = results.get("sigma_raw")
-        mean_sigma = mean_valid_sigma(sigma_raw)
-        if mean_sigma is not None:
+        corrected_sigma = results.get("corr_sigma")
+        if (sigma_raw is not None and corrected_sigma is not None
+                and math.isfinite(corrected_sigma)):
             self.graph_sigma_iter.set_data_named(
-                "Mean \u03c3", [1, max(2, len(sigma_raw))], [mean_sigma, mean_sigma]
+                "Corrected \u03c3 (median)", [1, max(2, len(sigma_raw))],
+                [corrected_sigma, corrected_sigma],
             )
         else:
-            self.graph_sigma_iter.set_data_named("Mean \u03c3", [], [])
+            self.graph_sigma_iter.set_data_named("Corrected \u03c3 (median)", [], [])
 
     def _on_seebeck_fit_ready(self, data: dict):
         """Add the V₁ vs V₂ fit graph to the seebeck splitter."""
