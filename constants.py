@@ -113,6 +113,8 @@ CURRENT_MEASUREMENT_VOLTAGE = 5.0
 
 # DAQ timeout (milliseconds)
 DAQ_TIMEOUT = 20000
+# The live thermocouple scan needs more time than a simple identity probe.
+SAMPLE_DISPLAY_TIMEOUT_MS = 8000
 
 # Integration time (number of power line cycles)
 DAQ_NPLC = 5
@@ -305,7 +307,55 @@ def _read_configured_channel(daq, channel: int):
         return None
 
 
-def _read_thermocouple_voltages(daq, *, display_only: bool = False):
+def _read_display_channels(daq, *, native_temperature: bool = False):
+    """Read channels 101 and 111 individually, without resetting the DAQ.
+
+    Called only when no measurement is using the instrument. Closing one
+    channel and making a direct reading avoids depending on the previous
+    scan configuration or the instrument's reading buffer.
+    """
+    channels = "(@101,111)"
+    readings = {}
+    try:
+        daq.write("ROUT:OPEN:ALL")
+        daq.write("FORM:DATA ASC")
+        if native_temperature:
+            # DAQ6510's built-in type-K conversion and internal cold junction.
+            daq.write(f'SENS:FUNC "TEMP", {channels}')
+            daq.write(f"SENS:TEMP:TRAN TC, {channels}")
+            daq.write(f"SENS:TEMP:TC:TYPE K, {channels}")
+            daq.write(f"SENS:TEMP:TC:RJUN:RSEL INT, {channels}")
+            daq.write(f"SENS:TEMP:UNIT CELS, {channels}")
+            daq.write(f"SENS:TEMP:ODET ON, {channels}")
+        else:
+            daq.write(f'SENS:FUNC "VOLT:DC", {channels}')
+            daq.write(f"VOLT:RANG {DAQ_VOLTAGE_RANGE:g}, {channels}")
+            daq.write(f"VOLT:NPLC {DAQ_NPLC:g}, {channels}")
+        daq.write("COUN 1")
+        for channel in SIGMA_SAMPLE_CHANNELS:
+            try:
+                daq.write("ROUT:OPEN:ALL")
+                daq.write(f"ROUT:CLOS (@{channel})")
+                readings[channel] = float(daq.query("READ?").strip())
+            except Exception:
+                try:
+                    daq.write("ABOR")
+                except Exception:
+                    pass
+    except Exception:
+        try:
+            daq.write("ABOR")
+        except Exception:
+            pass
+    finally:
+        try:
+            daq.write("ROUT:OPEN:ALL")
+        except Exception:
+            pass
+    return tuple(readings.get(channel) for channel in SIGMA_SAMPLE_CHANNELS)
+
+
+def _read_thermocouple_voltages(daq):
     """DC volts for channels 101 and 111, read the way Seebeck reads them.
 
     The cold-junction query has to be done before this. ``*RST`` opens every
@@ -316,27 +366,14 @@ def _read_thermocouple_voltages(daq, *, display_only: bool = False):
 
     Returns ``(voltage_101, voltage_111)`` in volts, or ``(None, None)``.
     """
-    # The experimental scan brackets V2's timestamp. For a display refresh
-    # only the two thermocouples need to be read.
-    channels = list(SIGMA_SAMPLE_CHANNELS) if display_only else [
-        101, 106, 111, 116, 111, 106, 101
-    ]
+    channels = [101, 106, 111, 116, 111, 106, 101]
     try:
         channel_str = ",".join(str(ch) for ch in channels)
-        if display_only:
-            # This runs only between measurements. Open any remaining matrix
-            # routes without resetting unrelated instrument configuration.
-            daq.write("ROUT:OPEN:ALL")
-        else:
-            daq.write("*RST")
+        daq.write("*RST")
         daq.write(f"ROUT:SCAN (@{channel_str})")
         daq.write(f'SENS:FUNC "VOLT:DC", (@{channel_str})')
         daq.write(f"VOLT:RANG {DAQ_VOLTAGE_RANGE:g}, (@{channel_str})")
         daq.write(f"VOLT:NPLC {DAQ_NPLC:g}, (@{channel_str})")
-        if display_only:
-            daq.write('ROUT:SCAN:BUFF "defbuffer1"')
-            daq.write("ROUT:SCAN:COUN:SCAN 1")
-            daq.write('TRAC:CLE "defbuffer1"')
         daq.write("INIT")
         daq.query("*OPC?")
         raw = daq.query(
@@ -346,24 +383,11 @@ def _read_thermocouple_voltages(daq, *, display_only: bool = False):
         voltages = [float(values[i]) for i in range(0, len(values), 2)]
         if len(voltages) < len(channels):
             return None, None
-        if display_only:
-            return voltages[0], voltages[1]
         voltage_101 = (voltages[0] + voltages[6]) / 2.0
         voltage_111 = (voltages[2] + voltages[4]) / 2.0
         return voltage_101, voltage_111
     except Exception:
-        if display_only:
-            try:
-                daq.write("ABOR")
-            except Exception:
-                pass
         return None, None
-    finally:
-        if display_only:
-            try:
-                daq.write("ROUT:OPEN:ALL")
-            except Exception:
-                pass
 
 
 def read_thermocouple_temperature(daq) -> Optional[float]:
@@ -390,7 +414,8 @@ def read_sigma_sample_temperature_from(daq, *, display_only: bool = False) -> Op
     added before the type-K conversion.
 
     Display reads use only channels 101 and 111, with the same cold-junction
-    conversion.
+    conversion. If the reference-junction query or voltage scan is unavailable,
+    use the DAQ's internally compensated thermocouple mode for the display.
     """
     try:
         reply = daq.query(":CAL:PROT:CARD1:REFTEMP?")
@@ -398,7 +423,19 @@ def read_sigma_sample_temperature_from(daq, *, display_only: bool = False) -> Op
         reply = ""
     ref101 = reference_temperature_for_channel(reply, 101)
     ref111 = reference_temperature_for_channel(reply, 111)
-    v101, v111 = _read_thermocouple_voltages(daq, display_only=display_only)
+    if display_only:
+        if ref101 is not None or ref111 is not None:
+            v101, v111 = _read_display_channels(daq)
+            temperature = sigma_temperature_from_voltages(v101, v111, ref101, ref111)
+            if temperature is not None and is_valid_temperature(temperature):
+                return temperature
+        # Some cards/firmware do not return the protected reference query.
+        # The instrument can still measure the thermocouples directly.
+        readings = _read_display_channels(daq, native_temperature=True)
+        valid = [float(t) for t in readings if is_valid_temperature(t)]
+        return round(sum(valid) / len(valid), 2) if valid else None
+
+    v101, v111 = _read_thermocouple_voltages(daq)
     return sigma_temperature_from_voltages(v101, v111, ref101, ref111)
 
 
@@ -420,15 +457,24 @@ def read_sigma_sample_temperature(
     if REMOTE_MODE:
         try:
             import requests
+            base_url = f"http://{INSTRUMENT_SERVER_HOST}:{INSTRUMENT_SERVER_PORT}"
             endpoint = "/display_sample_temperature" if display_only else "/sample_temperature"
-            url = f"http://{INSTRUMENT_SERVER_HOST}:{INSTRUMENT_SERVER_PORT}{endpoint}"
             resp = requests.get(
-                url,
+                base_url + endpoint,
                 headers={"X-Token": INSTRUMENT_SERVER_TOKEN},
-                timeout=20,
+                timeout=45 if display_only else 20,
             )
+            if display_only and resp.status_code in (404, 405):
+                # An older instrument server has only the experimental sample
+                # endpoint. This polling call is still made while the DAQ is idle.
+                resp = requests.get(
+                    base_url + "/sample_temperature",
+                    headers={"X-Token": INSTRUMENT_SERVER_TOKEN},
+                    timeout=45,
+                )
             resp.raise_for_status()
-            return float(resp.json()["temperature"])
+            temperature = resp.json()["temperature"]
+            return float(temperature) if is_valid_temperature(temperature) else None
         except Exception:
             return None
 

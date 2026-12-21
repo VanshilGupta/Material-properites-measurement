@@ -50,7 +50,7 @@ if _root not in sys.path:
     sys.path.insert(0, _root)
 
 from constants import (
-    DAQ_RESOURCE, PS_RESOURCE, DAQ_TIMEOUT,
+    DAQ_RESOURCE, PS_RESOURCE, DAQ_TIMEOUT, SAMPLE_DISPLAY_TIMEOUT_MS,
     EUROTHERM_COM_PORT, EUROTHERM_DEVICE_ADDRESS,
     EUROTHERM_BAUD_RATE, EUROTHERM_TIMEOUT,
     INSTRUMENT_SERVER_PORT, INSTRUMENT_SERVER_TOKEN,
@@ -218,7 +218,7 @@ def get_display_sample_temperature():
 def _read_sample_temperature(*, display_only: bool):
     # Match the local display polling timeout; the experimental read keeps
     # the instrument's configured timeout.
-    timeout = 2000 if display_only else DAQ_TIMEOUT
+    timeout = SAMPLE_DISPLAY_TIMEOUT_MS if display_only else DAQ_TIMEOUT
     try:
         if state.daq and state.daq._is_connected:
             instrument = state.daq.instrument

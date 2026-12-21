@@ -693,7 +693,7 @@ class MainWindow(QMainWindow):
         temp_row = QHBoxLayout()
         temp_row.setSpacing(8)
         self.current_temp_lbl = QLabel("\u2014  \u00b0C")
-        self.sample_temp_lbl = QLabel("\u2014  \u00b0C")
+        self.sample_temp_lbl = QLabel("Reading\u2026")
         for heading, value_lbl in (
             ("FURNACE TEMP.", self.current_temp_lbl),
             ("SAMPLE TEMP.", self.sample_temp_lbl),
@@ -1136,7 +1136,7 @@ class MainWindow(QMainWindow):
         if is_valid_temperature(temp_c):
             self.sample_temp_lbl.setText(f"{float(temp_c):.1f}  \u00b0C")
         else:
-            self.sample_temp_lbl.setText("\u2014  \u00b0C")
+            self.sample_temp_lbl.setText("Unavailable")
 
     def _on_temp_read_failed(self):
         """Called when the controller responded but returned no usable value."""
@@ -1330,7 +1330,8 @@ class MainWindow(QMainWindow):
             "Latest simulated sample temperature" if config["simulation"] else
             "Latest sample temperature from the DAQ thermocouples"
         )
-        self._update_sample_temp(None)
+        if config["simulation"]:
+            self._update_sample_temp(None)
         self._cycle_using_furnace = config.get("cycle_mode", False) and not config["simulation"]
         self._refresh_furnace_status()
 

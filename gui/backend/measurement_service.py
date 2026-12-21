@@ -54,7 +54,7 @@ from measure_sigma import (                                 # noqa: E402
 from master_file import append_master_row, master_file_path  # noqa: E402
 from seebeck_measurement import SeebeckMeasurement           # noqa: E402
 from constants import (                                     # noqa: E402
-    DAQ_RESOURCE, PS_RESOURCE,
+    DAQ_RESOURCE, PS_RESOURCE, SAMPLE_DISPLAY_TIMEOUT_MS,
     is_valid_temperature, read_current_temperature,
     read_sigma_sample_temperature,
 )
@@ -158,6 +158,7 @@ class _MeasurementWorker(QObject):
         self._simulation = False
         self._last_sample_poll = float("-inf")
         self._last_display_temperature = None
+        self._sample_display_failed = False
 
     # ── public control ───────────────────────────────────────────────────
 
@@ -276,6 +277,7 @@ class _MeasurementWorker(QObject):
             else:
                 self._last_sample_poll = float("-inf")
                 self._last_display_temperature = None
+                self._sample_display_failed = False
                 self.sample_temperature_read.emit(None)
         finally:
             self.idle_check_finished.emit()
@@ -290,13 +292,24 @@ class _MeasurementWorker(QObject):
         self._last_sample_poll = now
         try:
             temperature = read_sigma_sample_temperature(
-                timeout_ms=_PROBE_TIMEOUT_MS, display_only=True,
+                timeout_ms=SAMPLE_DISPLAY_TIMEOUT_MS, display_only=True,
             )
         except Exception:
             temperature = None
         self._last_display_temperature = (
             float(temperature) if is_valid_temperature(temperature) else None
         )
+        if self._last_display_temperature is None:
+            if not self._sample_display_failed:
+                self._log("Sample temperature unavailable: could not read the "
+                          "DAQ thermocouples on channels 101 and 111. Retrying "
+                          "when the DAQ is idle.")
+            self._sample_display_failed = True
+        else:
+            if self._sample_display_failed:
+                self._log(f"Sample temperature restored: "
+                          f"{self._last_display_temperature:.1f} °C")
+            self._sample_display_failed = False
         self.sample_temperature_read.emit(self._last_display_temperature)
 
     def _check_required_instruments(self, cycle: bool) -> list[str]:
